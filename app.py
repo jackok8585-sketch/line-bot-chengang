@@ -798,7 +798,7 @@ def _call_openai(messages: list[dict], system: str = SYSTEM_PROMPT, max_tokens: 
             "model": AI_MODEL,
             "messages": [{"role": "system", "content": system}] + messages,
             "max_tokens": max_tokens,
-            "temperature": 0.7,
+            "temperature": 0.9,
         },
         timeout=AI_TIMEOUT_SECONDS,
     )
@@ -819,7 +819,7 @@ def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_token
             "system": system,
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": 0.7,
+            "temperature": 0.9,
         },
         timeout=AI_TIMEOUT_SECONDS,
     )
