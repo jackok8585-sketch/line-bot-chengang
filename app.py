@@ -17,6 +17,8 @@
       不回覆、不打擾；被 @提及、訊息含「發言人」/「轉型正義」，
       或引用回覆機器人自己的訊息（quotedMessageId 命中）才回覆，
       回覆時依完整群組對話 + 長期摘要歸納分析。
+      只 tag 沒其他文字（或引用+tag）也回覆，依引用內容/最近記錄
+      回答最近未答的問題（如踢人：機器人沒權限，幽默整頓點名）。
     - 主動插話：群組累計 15 則未插話訊息時，用 push 主動插一句，
       兩次至少間隔 10 分鐘（節制 LINE 免費 push 額度）。
     - 個人聊天：一律回覆。
@@ -402,18 +404,22 @@ def reply_text(reply_token: str, text: str) -> list:
     if not CHANNEL_ACCESS_TOKEN or not reply_token:
         app.logger.warning("缺少 access token 或 replyToken，略過回覆")
         return []
-    resp = requests.post(
-        LINE_REPLY_URL,
-        headers={
-            "Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "replyToken": reply_token,
-            "messages": [{"type": "text", "text": text[:5000]}],
-        },
-        timeout=10,
-    )
+    try:
+        resp = requests.post(
+            LINE_REPLY_URL,
+            headers={
+                "Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "replyToken": reply_token,
+                "messages": [{"type": "text", "text": text[:5000]}],
+            },
+            timeout=10,
+        )
+    except Exception:
+        app.logger.exception("LINE reply API 失敗")
+        return []
     if resp.status_code != 200:
         app.logger.warning("LINE reply API 回應 %s: %s", resp.status_code, resp.text)
         return []
@@ -452,6 +458,31 @@ def is_mentioned(message: dict) -> bool:
         if mentionee.get("isSelf"):
             return True
     return False
+
+
+def _remaining_text(message: dict, text: str) -> str:
+    """去掉 @提及與機器人名字後剩下的文字；空字串代表只 tag 沒打其他字。
+    用 mentionees 的 index/length 精確切除（LINE webhook 有提供），
+    再清掉名字字面與標點空白。"""
+    result = text or ""
+    mentionees = ((message or {}).get("mention") or {}).get("mentionees") or []
+    ranges = []
+    for m in mentionees:
+        try:
+            start = int(m.get("index"))
+            length = int(m.get("length"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= start < len(result) and length > 0:
+            ranges.append((start, min(start + length, len(result))))
+    for start, end in sorted(ranges, reverse=True):
+        result = result[:start] + result[end:]
+    for name in ("@聊天的轉型正義", "@宸綱的發言人", "聊天的轉型正義", "宸綱的發言人"):
+        result = result.replace(name, "")
+    result = result.strip(" \t\r\n：:，,。.！!？?、~～")
+    if result in ("轉型正義", "發言人"):  # 只打關鍵字叫它，也算只 tag
+        return ""
+    return result
 
 
 def _call_openai(messages: list[dict], system: str = SYSTEM_PROMPT, max_tokens: int = AI_MAX_TOKENS) -> str:
@@ -541,6 +572,14 @@ def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
           "例如：記錄裡有人剛說「垃圾Ai」，接著別人 tag 你說「他罵你」，"
           "你就直接知道自己被罵垃圾Ai，直接回嗆或吐槽，"
           "不要反問「他罵我什麼」。"
+          "最新訊息若只有 tag 你、沒打其他字（可能還引用了上面一則訊息），"
+          "那就是叫你回答引用內容／記錄裡最近一個還沒被你回答的問題或話題，"
+          "直接回答那題，不要裝沒事、不要只回好、不要問叫我幹嘛。"
+          "例如 Vincent 先問「你可以把沒講話的人踢出群組嗎」、"
+          "接著引用那句只 tag 你，你要回答踢人這題："
+          "LINE 機器人沒有踢人權限、你踢不了人，"
+          "但可以幽默整頓、點名催沒講話的人自己出來，"
+          "不要假裝你能踢人。"
           "大部分回覆正常聊天，"
           "可以歸納大家剛聊了什麼、吐槽或拋哲學問題。"
           "小名稱（狀態+名字）偶爾才給，不要每則回覆都定義人、貼標籤；"
@@ -594,9 +633,24 @@ def maybe_interject(source: dict, context_key: str) -> bool:
     return sent
 
 
-def rule_fallback(text: str) -> str:
-    """AI 不可用時的簡單規則回覆（低風險：招呼、身分、致謝；其餘簡短反問）。"""
+KICK_REPLY = ("踢人我沒權限啦 LINE沒給我這把刀 "
+              "但整頓可以 沒講話的自己出來 不要等我點名")
+
+
+def rule_fallback(text: str, context_key: str = "",
+                  mention_only: bool = False) -> str:
+    """AI 不可用時的簡單規則回覆（低風險：招呼、身分、致謝；其餘簡短反問）。
+    只 tag 沒文字時依最近記錄回：記錄裡在問踢人就回答踢人這題。"""
     cleaned = text.strip()
+    if mention_only or "踢" in cleaned:
+        try:
+            recent = _transcript(_get_history(context_key)) if context_key else ""
+        except Exception:
+            recent = ""
+        if "踢" in cleaned or any(k in recent for k in ("踢出", "踢人", "踢掉")):
+            return KICK_REPLY
+        if mention_only:
+            return "叫我就是要整頓是不是 沒講話的自己出來 你再想想"
     lowered = cleaned.lower()
     if any(k in lowered for k in ("你好", "哈囉", "hi", "hello")):
         return "嗨 有事跟我說就好"
@@ -608,11 +662,14 @@ def rule_fallback(text: str) -> str:
 
 
 def generate_reply(text: str, context_key: str = "default",
-                   already_recorded: bool = False, speaker: str = "") -> str:
+                   already_recorded: bool = False, speaker: str = "",
+                   mention_only: bool = False, quoted: bool = False) -> str:
     """依優先序產生回覆：代發言 > 真正敏感攔截 > 誠實表明 > AI > 規則 fallback。
     already_recorded=True 表示最新訊息已先記錄進歷史（群組全記錄流程），
     這裡只補記機器人的回覆，不重複記使用者訊息。
-    speaker 為最新訊息發話者，傳給 AI 標明是誰在說話。"""
+    speaker 為最新訊息發話者，傳給 AI 標明是誰在說話。
+    mention_only=True 表示只 tag 機器人沒打其他字（quoted 表示還引用了
+    上面一則訊息）：依引用內容/最近記錄回答最近未答的問題，絕不沉默。"""
     cleaned = text.strip()
     reply = None
 
@@ -634,15 +691,30 @@ def generate_reply(text: str, context_key: str = "default",
 
     # 4. AI 回覆（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
     if reply is None:
-        ai_text = cleaned.replace("@宸綱的發言人", "").replace("@聊天的轉型正義", "").strip() or cleaned
+        if mention_only:
+            # 只 tag 沒文字：舊版把「@聊天的轉型正義」原樣送 AI，
+            # AI 沒被指示回答引用/記錄裡的問題，容易狀況外或回空。
+            # 明確指示依引用內容與最近記錄回答最近未答的那題。
+            ai_text = (
+                "（只 tag 你，沒打其他字"
+                + ("，而且引用了上面一則訊息" if quoted else "")
+                + "。請依引用內容與最近聊天記錄，"
+                  "直接回答記錄裡最近一個還沒被你回答的問題或話題，"
+                  "不要只回好、不要問叫我幹嘛。"
+                  "若那題是把沒講話的人踢出群組：說明 LINE 機器人"
+                  "沒有踢人權限、踢不了人，但幽默整頓點名催人說話。）"
+            )
+        else:
+            ai_text = cleaned.replace("@宸綱的發言人", "").replace("@聊天的轉型正義", "").strip() or cleaned
         reply = ai_reply(ai_text, context_key, speaker=speaker)
         if reply and not already_recorded:
             _append_history(context_key, ai_text, reply)
             return reply
 
-    # 5. AI 失敗或未設定：規則 fallback
+    # 5. AI 失敗或未設定：規則 fallback（只 tag 也依記錄回答，不沉默）
     if reply is None:
-        reply = rule_fallback(cleaned)
+        reply = rule_fallback(cleaned, context_key=context_key,
+                              mention_only=mention_only)
 
     if already_recorded:
         # 機器人已開口，歸零主動插話計數（節制 push）
@@ -687,20 +759,33 @@ def handle_event(event: dict) -> None:
         or (is_group and _is_quoted_bot_message(context_key, message))
     )
 
+    # 只 tag 沒其他文字（或引用+tag）也算叫它，依引用/記錄回答
+    quoted = bool(message.get("quotedMessageId"))
+    mention_only = triggered and not _remaining_text(message, text)
+
     # 序列化處理，避免同時多則訊息讀寫記憶互相覆蓋
     with _history_lock:
-        # 所有訊息先默默記錄（含發話者名字）；未被叫到的群組訊息累計插話計數
+        # 所有訊息先默默記錄（含發話者名字）；未被叫到的群組訊息累計插話計數。
+        # 引用訊息 webhook 只給 quotedMessageId、不給引用內容，
+        # 記錄時標註引用，讓 AI 知道要回上面那則（內容在記錄裡找得到）。
         speaker = get_display_name(source) if is_group else ""
-        _record_message(context_key, speaker, text,
+        record_text = text + "（引用了上面一則訊息）" if quoted else text
+        _record_message(context_key, speaker, record_text,
                         count_interject=is_group and not triggered)
 
         if triggered:
             # 個人聊天一律回；群組被 @ 或提到「發言人」/「轉型正義」才回，
             # 回覆依完整群組對話+摘要歸納分析
-            sent_ids = reply_text(
-                reply_token,
-                generate_reply(text, context_key, already_recorded=True,
-                               speaker=speaker))
+            try:
+                reply = generate_reply(text, context_key, already_recorded=True,
+                                       speaker=speaker,
+                                       mention_only=mention_only,
+                                       quoted=quoted)
+            except Exception:
+                app.logger.exception("產生回覆失敗，用規則 fallback")
+                reply = rule_fallback(text, context_key=context_key,
+                                      mention_only=mention_only)
+            sent_ids = reply_text(reply_token, reply)
             _remember_bot_message_ids(context_key, sent_ids)
         elif is_group:
             # 沒被叫到：只記錄，聊太熱鬧（達門檻+過冷卻）才主動插一句
