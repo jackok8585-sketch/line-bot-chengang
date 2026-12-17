@@ -148,6 +148,7 @@ _poked_vincent: dict[str, bool] = {}  # context_key -> /poke-vincent 是否已�
 _last_summary_at: dict[str, float] = {}  # context_key -> 上次六小時總結時間
 _updated_at: dict[str, float] = {}  # context_key -> 最後更新時間（記憶體 fallback）
 _members: dict[str, dict] = {}  # context_key -> {userId: displayName}（記憶體 fallback）
+_aliases: dict[str, dict] = {}  # context_key -> {群組暱稱: userId}（記憶體 fallback）
 _last_spoke: dict[str, dict] = {}  # context_key -> {userId: 最後發言 ts}（記憶體 fallback）
 _members_synced_at: dict[str, float] = {}  # context_key -> 成員清單上次同步時間
 _members_ids_status: dict[str, int] = {}  # context_key -> members/ids API 最近狀態碼（0=未呼叫/例外）
@@ -181,7 +182,7 @@ def _empty_state() -> dict:
     return {"summary": "", "history": [], "interject_count": 0,
             "last_interject_at": 0.0, "bot_message_ids": [],
             "poked_vincent": False, "last_summary_at": 0.0,
-            "updated_at": 0.0, "members": {}, "last_spoke": {},
+            "updated_at": 0.0, "members": {}, "aliases": {}, "last_spoke": {},
             "members_synced_at": 0.0, "members_ids_status": 0}
 
 
@@ -212,6 +213,9 @@ def _load_state(context_key: str) -> dict:
                 mem = data.get("members") or {}
                 state["members"] = {str(k): str(v) for k, v in mem.items()
                                      if k and v} if isinstance(mem, dict) else {}
+                ali = data.get("aliases") or {}
+                state["aliases"] = {str(k): str(v) for k, v in ali.items()
+                                     if k and v} if isinstance(ali, dict) else {}
                 spoke = data.get("last_spoke") or {}
                 if isinstance(spoke, dict):
                     for k, v in spoke.items():
@@ -243,6 +247,7 @@ def _load_state(context_key: str) -> dict:
             "last_summary_at": float(_last_summary_at.get(context_key) or 0.0),
             "updated_at": float(_updated_at.get(context_key) or 0.0),
             "members": dict(_members.get(context_key) or {}),
+            "aliases": dict(_aliases.get(context_key) or {}),
             "last_spoke": dict(_last_spoke.get(context_key) or {}),
             "members_synced_at": float(
                 _members_synced_at.get(context_key) or 0.0),
@@ -277,6 +282,7 @@ def _save_state(context_key: str, state: dict) -> None:
         _last_summary_at[context_key] = float(state.get("last_summary_at") or 0.0)
         _updated_at[context_key] = float(state.get("updated_at") or 0.0)
         _members[context_key] = dict(state.get("members") or {})
+        _aliases[context_key] = dict(state.get("aliases") or {})
         _last_spoke[context_key] = dict(state.get("last_spoke") or {})
         _members_synced_at[context_key] = float(
             state.get("members_synced_at") or 0.0)
@@ -417,14 +423,51 @@ def _is_quoted_bot_message(context_key: str, message: dict) -> bool:
     return str(quoted_id) in _load_state(context_key)["bot_message_ids"]
 
 
-def _remember_member(context_key: str, user_id: str, name: str) -> None:
-    """存群組成員 userId↔displayName，供之後 textV2 真 tag。"""
-    if not context_key or not user_id or not name or name == "群友":
+def _mention_alias(text: str, mentionee: dict) -> str:
+    """用 mentionee 的 index/length 從原文切出 @ 後的群組暱稱。
+
+    LINE webhook 的 mention index/length 指向原文中「@暱稱」整段
+    （暱稱是群組裡設的稱呼，可能與 LINE 顯示名稱不同，如嘲凱/Roy）。
+    切不到、不是 @ 開頭、或暱稱為空/機器人自己時回空字串。"""
+    try:
+        start = int(mentionee.get("index"))
+        length = int(mentionee.get("length"))
+    except (TypeError, ValueError):
+        return ""
+    text = text or ""
+    if length <= 1 or not (0 <= start < len(text)):
+        return ""
+    segment = text[start:start + length]
+    if not segment.startswith("@"):
+        return ""
+    alias = segment[1:].strip()
+    if not alias or alias in (BOT_NAME, "宸綱的發言人", "群友"):
+        return ""
+    return alias
+
+
+def _remember_member(context_key: str, user_id: str, name: str,
+                     alias: str = "") -> None:
+    """存群組成員 userId↔displayName 與暱稱別名 {暱稱: userId}，
+    供之後 @顯示名稱 或 @暱稱 都能轉 textV2 真 tag。"""
+    if not context_key or not user_id:
+        return
+    alias = (alias or "").strip()
+    if alias in (BOT_NAME, "宸綱的發言人", "群友"):
+        alias = ""
+    if (not name or name == "群友") and not alias:
         return
     with _history_lock:
         state = _load_state(context_key)
-        if state.setdefault("members", {}).get(str(user_id)) != name:
+        changed = False
+        if name and name != "群友" and \
+                state.setdefault("members", {}).get(str(user_id)) != name:
             state["members"][str(user_id)] = name
+            changed = True
+        if alias and state.setdefault("aliases", {}).get(alias) != str(user_id):
+            state["aliases"][alias] = str(user_id)
+            changed = True
+        if changed:
             _save_state(context_key, state)
 
 
@@ -586,7 +629,8 @@ _MENTION_ALL_ALIASES = ("群組各位", "所有人", "All", "all", "ALL", "大�
 def _build_text_message(text: str, context_key: str = "") -> dict:
     """把文字裡的 @名字 / @All 轉成 LINE textV2 真 tag。
 
-    名字對照該群組狀態 members（userId↔displayName，從每則訊息累積）；
+    名字對照該群組狀態 members（userId↔displayName）與 aliases
+    （群組暱稱→userId，從 mention 原文學到），@暱稱 也轉真 tag；
     @All/@群組各位/@所有人/@大家/@各位 轉 mentionee type=all。
     只有群組/聊天室（context C/R 開頭）能 mention；個人聊天或沒有
     可轉的 @ 時回一般 text。textV2 的 { } 是控制字元，一般文字裡的
@@ -596,14 +640,20 @@ def _build_text_message(text: str, context_key: str = "") -> dict:
     if not context_key or context_key[:1] not in ("C", "R") or "@" not in text:
         return {"type": "text", "text": text}
     try:
-        members = _load_state(context_key).get("members") or {}
+        state = _load_state(context_key)
+        members = state.get("members") or {}
+        aliases = state.get("aliases") or {}
     except Exception:
-        members = {}
-    # 名字 -> userId（同名取最後存的）；長名字優先，避免短名吃掉長名
+        members, aliases = {}, {}
+    # 名字 -> userId（同名取最後存的）；長名字優先，避免短名吃掉長名。
+    # 暱稱別名是從實際 mention 學到的對應，同名衝突時以別名為準。
     name_to_id = {}
     for uid, name in members.items():
         if name and name != "群友":
             name_to_id[str(name)] = str(uid)
+    for alias, uid in aliases.items():
+        if alias and uid and str(alias) != "群友":
+            name_to_id[str(alias)] = str(uid)
     candidates = [(alias, None) for alias in _MENTION_ALL_ALIASES]
     candidates += [(name, uid) for name, uid in name_to_id.items()]
     candidates.sort(key=lambda c: len(c[0]), reverse=True)
@@ -807,19 +857,24 @@ def _context_block(context_key: str) -> str:
                 ts = 0.0
             if ts:
                 stamps.append(ts)
-    # 可真 tag 名單 = 已學到 userId 的成員顯示名稱（members values）；
+    # 可真 tag 名單 = 已學到 userId 的成員顯示名稱（members values）
+    # + 群組暱稱別名（aliases keys，從 mention 原文學到）。
     # 顯示名稱可能與群組暱稱不同（如嘲凱的顯示名稱是 Roy），
-    # Claude 要 tag 就原樣寫 @顯示名稱，送出時才轉得成真 tag。
+    # Claude 寫 @暱稱 或 @顯示名稱，送出時都轉得成真 tag。
     taggable = []
     for name in (state.get("members") or {}).values():
         name = str(name or "").strip()
         if name and name not in ("群友", BOT_NAME) and name not in taggable:
             taggable.append(name)
+    for alias in (state.get("aliases") or {}):
+        alias = str(alias or "").strip()
+        if alias and alias not in ("群友", BOT_NAME) and alias not in taggable:
+            taggable.append(alias)
     facts = [f"現在時間：{_fmt_ts(time.time())}",
              "群組名單：" + "、".join(SEED_ROSTER),
              "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")
-             + "（訊息中 @ 後面是 LINE 顯示名稱，可能與群組暱稱不同；"
-               "要 tag 就原樣寫 @顯示名稱）"]
+             + "（含 LINE 顯示名稱與群組暱稱，兩者可能不同指同一人；"
+               "要 tag 就原樣寫 @暱稱 或 @顯示名稱）"]
     if stamps:
         facts.append(f"你的聊天記錄從 {_fmt_ts(min(stamps))} 開始，"
                      f"最新一則 {_fmt_ts(max(stamps))}；"
@@ -1021,7 +1076,8 @@ def handle_event(event: dict) -> None:
                         count_interject=is_group and not triggered,
                         user_id=source.get("userId") or "" if is_group else "")
         if is_group:
-            # 被 tag 的人也存 userId↔名字（之後機器人才能反過來 tag 他，
+            # 被 tag 的人也存 userId↔顯示名稱，並用 mention index/length
+            # 從原文切出 @暱稱 存別名（之後 @暱稱 也能真 tag，
             # 就算他本人還沒說過話）
             for mentionee in ((message.get("mention") or {})
                               .get("mentionees") or []):
@@ -1029,7 +1085,8 @@ def handle_event(event: dict) -> None:
                 if mid and not mentionee.get("isSelf"):
                     msrc = dict(source, userId=mid)
                     _remember_member(context_key, mid,
-                                     get_display_name(msrc))
+                                     get_display_name(msrc),
+                                     alias=_mention_alias(text, mentionee))
 
         if triggered:
             # 個人聊天一律回；群組被 @ 或提到「發言人」/「轉型正義」才回，
@@ -1294,6 +1351,7 @@ def debug_groups():
             _save_state(context_key, state)
             groups.append({
                 "members": len(state.get("members") or {}),
+                "aliases": len(state.get("aliases") or {}),
                 "last_spoke": len(state.get("last_spoke") or {}),
                 "history_speakers": len(_history_speakers(state)),
                 "members_ids_status": status,
