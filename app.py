@@ -101,6 +101,9 @@ def _load_system_prompt() -> str:
           "自己做決定式回覆（例如直接答應、反問時間地點、幽默吐槽），"
           "不要推託、不要說等本人確認。"
         + "絕對不要提及宸綱或 Chang 本人，不要說代他決定或等他確認。"
+        + "回覆前必須先逐行讀完提供的最近群組聊天記錄（每行開頭是發話者），"
+          "記錄裡已經有的事直接引用、直接反應，不要裝不知道、"
+          "不要反問記錄裡已經寫明的內容。"
         + "只有密碼、驗證碼、私人地址、身分證、銀行帳號等真正敏感資料不能洩漏，"
           "被索取時簡短帶過換話題。"
         + "只輸出要傳送的訊息本身，1-3 句就夠，不要加引號或說明。"
@@ -440,23 +443,38 @@ def _call_ai(messages: list[dict]) -> str | None:
 
 
 def _context_block(context_key: str) -> str:
-    """長期摘要 + 最近完整對話紀錄，給 AI 歸納分析用。"""
+    """長期摘要 + 最近完整對話紀錄，給 AI 歸納分析用。
+    記錄區塊加醒目標題，強調回覆前必須先讀完。"""
     summary, history = _load_memory(context_key)
     parts = []
     if summary:
-        parts.append(f"[長期記憶摘要]\n{summary}")
+        parts.append(f"【長期記憶摘要】\n{summary}")
     if history:
-        parts.append(f"[最近對話紀錄，每行開頭是發話者]\n{_transcript(history)}")
+        parts.append(
+            "【最近群組聊天記錄——回覆前必須先逐行讀完，每行開頭是發話者，"
+            "最後一行就是最新訊息】\n"
+            + _transcript(history)
+            + "\n【聊天記錄結束】"
+        )
     return "\n\n".join(parts)
 
 
-def ai_reply(text: str, context_key: str) -> str | None:
-    """依完整群組對話+摘要產生回覆；AI 不可用回 None（走規則 fallback）。"""
+def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
+    """依完整群組對話+摘要產生回覆；AI 不可用回 None（走規則 fallback）。
+    speaker 為最新訊息發話者，讓 AI 知道是誰在 tag 它。"""
     context = _context_block(context_key)
+    latest = f"{speaker}：{text}" if speaker else text
     prompt = (
         (context + "\n\n" if context else "")
-        + f"[最新訊息]\n{text}\n\n"
-        + "依上面的對話紀錄與長期記憶回應最新訊息：大部分回覆正常聊天，"
+        + f"【最新訊息（發話者：{speaker or '對方'}）】\n{latest}\n\n"
+        + "回覆前先逐行讀完上面的最近群組聊天記錄，搞清楚誰剛說了什麼、"
+          "話題進行到哪，再回應最新訊息。"
+          "記錄裡已經有的事直接引用、直接反應，不要裝不知道、不要狀況外，"
+          "更不要反問記錄裡已經寫明的內容。"
+          "例如：記錄裡有人剛說「垃圾Ai」，接著別人 tag 你說「他罵你」，"
+          "你就直接知道自己被罵垃圾Ai，直接回嗆或吐槽，"
+          "不要反問「他罵我什麼」。"
+          "大部分回覆正常聊天，"
           "可以歸納大家剛聊了什麼、吐槽或拋哲學問題。"
           "小名稱（狀態+名字）偶爾才給，不要每則回覆都定義人、貼標籤；"
           "真的給時就只輸出短短一句標籤本身（例如「變態Roy」），"
@@ -474,6 +492,8 @@ def ai_interject(context_key: str) -> str:
     prompt = (
         (context + "\n\n" if context else "")
         + "群組聊得很熱鬧，你現在主動跳出來插一句話（沒人 tag 你）。"
+          "插話前先逐行讀完上面的最近群組聊天記錄，搞清楚誰剛說了什麼，"
+          "記錄裡已有的事直接引用反應，不要狀況外、不要反問已寫明的內容。"
           "依最近對話選一種：歸納總結大家目前狀態、幽默吐槽、或拋一個哲學問題。"
           "小名稱（狀態+名字）偶爾才給，不要每次插話都定義人、貼標籤；"
           "真的給時就只輸出短短一句標籤本身（例如「變態Roy」），"
@@ -520,10 +540,11 @@ def rule_fallback(text: str) -> str:
 
 
 def generate_reply(text: str, context_key: str = "default",
-                   already_recorded: bool = False) -> str:
+                   already_recorded: bool = False, speaker: str = "") -> str:
     """依優先序產生回覆：代發言 > 真正敏感攔截 > 誠實表明 > AI > 規則 fallback。
     already_recorded=True 表示最新訊息已先記錄進歷史（群組全記錄流程），
-    這裡只補記機器人的回覆，不重複記使用者訊息。"""
+    這裡只補記機器人的回覆，不重複記使用者訊息。
+    speaker 為最新訊息發話者，傳給 AI 標明是誰在說話。"""
     cleaned = text.strip()
     reply = None
 
@@ -546,7 +567,7 @@ def generate_reply(text: str, context_key: str = "default",
     # 4. AI 回覆（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
     if reply is None:
         ai_text = cleaned.replace("@宸綱的發言人", "").replace("@聊天的轉型正義", "").strip() or cleaned
-        reply = ai_reply(ai_text, context_key)
+        reply = ai_reply(ai_text, context_key, speaker=speaker)
         if reply and not already_recorded:
             _append_history(context_key, ai_text, reply)
             return reply
@@ -606,7 +627,8 @@ def handle_event(event: dict) -> None:
             # 個人聊天一律回；群組被 @ 或提到「發言人」/「轉型正義」才回，
             # 回覆依完整群組對話+摘要歸納分析
             reply_text(reply_token,
-                       generate_reply(text, context_key, already_recorded=True))
+                       generate_reply(text, context_key, already_recorded=True,
+                                      speaker=speaker))
         elif is_group:
             # 沒被叫到：只記錄，聊太熱鬧（達門檻+過冷卻）才主動插一句
             maybe_interject(source, context_key)
