@@ -92,6 +92,17 @@ WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
 # Claude 依人格指南+聊天記錄決定，程式不做沉默判斷。
 SEED_ROSTER = ("Vincent", "亞斯伯", "公魔", "吃素的", "嘲凱", "Jack綱")
 
+# 暱稱對照（使用者截圖提供）：群組暱稱 -> LINE 顯示名稱。
+# Claude 叫人用暱稱（@亞斯伯），送出時程式用顯示名稱找已學到的
+# userId 轉真 tag，不必等群組裡再 tag 一次學別名。
+SEED_ALIASES = {
+    "亞斯伯": "楊雅丞",
+    "公魔": "Tony",
+    "吃素的": "Allen 蔡睿豪",
+    "嘲凱": "Roy 朝凱",
+    "Vincent": "Vincent",
+}
+
 # 真正敏感資料：只攔截索取密碼/驗證碼/私人地址等祕密與個資，不洩漏。
 # 約嗎/邀約/承諾/價格/感情/道歉等一律不攔截，交 AI 聰明即興回覆。
 SENSITIVE_REQUEST_RE = re.compile(
@@ -654,6 +665,12 @@ def _build_text_message(text: str, context_key: str = "") -> dict:
     for alias, uid in aliases.items():
         if alias and uid and str(alias) != "群友":
             name_to_id[str(alias)] = str(uid)
+    # 種子暱稱對照：暱稱 -> 顯示名稱 -> 已學到的 userId。
+    # 實際 mention 學到的別名優先，不覆蓋。
+    for nickname, display in SEED_ALIASES.items():
+        uid = name_to_id.get(display)
+        if uid and nickname not in name_to_id:
+            name_to_id[nickname] = uid
     candidates = [(alias, None) for alias in _MENTION_ALL_ALIASES]
     candidates += [(name, uid) for name, uid in name_to_id.items()]
     candidates.sort(key=lambda c: len(c[0]), reverse=True)
@@ -870,6 +887,10 @@ def _context_block(context_key: str) -> str:
         alias = str(alias or "").strip()
         if alias and alias not in ("群友", BOT_NAME) and alias not in taggable:
             taggable.append(alias)
+    # 種子暱稱：顯示名稱已學到 userId 的，暱稱也可真 tag
+    for nickname, display in SEED_ALIASES.items():
+        if display in taggable and nickname not in taggable:
+            taggable.append(nickname)
     facts = [f"現在時間：{_fmt_ts(time.time())}",
              "群組名單：" + "、".join(SEED_ROSTER),
              "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")
