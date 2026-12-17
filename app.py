@@ -9,7 +9,7 @@
                                anthropic: claude-haiku-4-5
     UPSTASH_REDIS_REST_URL     選填，長期記憶（未設定用記憶體，重啟清空）
     UPSTASH_REDIS_REST_TOKEN   選填，Upstash Redis REST token
-    POKE_TOKEN                 選填，一次性 /poke-vincent 端點驗證 token
+    POKE_TOKEN                 選填，/poke-vincent 與 /summary 端點驗證 token
 
 行為:
     - 驗證 X-Line-Signature，驗證失敗回 400。
@@ -28,6 +28,10 @@
     - AI 的 system prompt 是 style_guide.md 全文；長期記憶存 Upstash
       （summary + 最近 60 則 history，滿了自動摘要），未設定時用記憶體。
     - join 事件（被加入群組/聊天室）：發歡迎訊息。
+    - GET /summary?token=POKE_TOKEN（外部定時器每 6 小時敲一次）：
+      掃所有群組記憶，近 6 小時有新訊息的群組 push 一句 AI 總結+
+      歡迎/整頓；6 小時內已總結過的群組不重複。歷史每則帶 ts 時間戳，
+      舊記錄無 ts 視為舊訊息（不觸發總結）。
 """
 
 import base64
@@ -69,6 +73,11 @@ HISTORY_KEEP_AFTER_SUMMARY = 30
 # LINE 免費方案 push 額度有限（每月約 200 則），門檻+冷卻雙重節制。
 INTERJECT_THRESHOLD = 15
 INTERJECT_COOLDOWN_SECONDS = 10 * 60
+
+# 六小時總結：/summary 被外部定時器敲時，近此秒數內有新訊息的群組才總結，
+# 且距上次總結未滿此秒數的群組跳過（防定時器重敲/手動重打造成洗版燒額度）。
+SUMMARY_WINDOW_SECONDS = 6 * 3600
+SUMMARY_FALLBACK = "好 這六小時我都看完了 聊得不錯 沒講話的自己出來 你再想想"
 
 WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
 
@@ -123,7 +132,8 @@ SYSTEM_PROMPT = _load_system_prompt()
 # 對話狀態：key 為 groupId / roomId / userId。
 # 有 Upstash 時存 Redis（長期記憶：summary + 最近 60 則 history +
 # 主動插話計數/時間）；未設定或 DB 失敗時 fallback 記憶體（重啟清空）。
-# history 每則格式：{"role": "user"/"assistant", "name": 發話者, "content": 文字}
+# history 每則格式：{"role": "user"/"assistant", "name": 發話者,
+# "content": 文字, "ts": epoch 秒}（舊記錄無 ts，視為舊訊息）
 # 群友訊息 content 為「名字：文字」，讓 AI 分得清誰說的。
 _history_lock = threading.RLock()
 _histories: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_MAX))
@@ -131,6 +141,7 @@ _summaries: dict[str, str] = {}
 _interject_state: dict[str, dict] = {}  # context_key -> {count, last_at}
 _bot_message_ids: dict[str, list] = {}  # context_key -> 最近 bot 訊息 id（引用觸發用）
 _poked_vincent: dict[str, bool] = {}  # context_key -> /poke-vincent 是否已推過
+_last_summary_at: dict[str, float] = {}  # context_key -> 上次六小時總結時間
 _updated_at: dict[str, float] = {}  # context_key -> 最後更新時間（記憶體 fallback）
 BOT_MESSAGE_IDS_MAX = 50  # 每群組保留最近 50 個 bot 訊息 id
 
@@ -161,7 +172,8 @@ def _redis_command(command: list) -> object:
 def _empty_state() -> dict:
     return {"summary": "", "history": [], "interject_count": 0,
             "last_interject_at": 0.0, "bot_message_ids": [],
-            "poked_vincent": False, "updated_at": 0.0}
+            "poked_vincent": False, "last_summary_at": 0.0,
+            "updated_at": 0.0}
 
 
 def _load_state(context_key: str) -> dict:
@@ -186,6 +198,7 @@ def _load_state(context_key: str) -> dict:
                     str(i) for i in (data.get("bot_message_ids") or [])
                 ][-BOT_MESSAGE_IDS_MAX:]
                 state["poked_vincent"] = bool(data.get("poked_vincent"))
+                state["last_summary_at"] = float(data.get("last_summary_at") or 0.0)
                 state["updated_at"] = float(data.get("updated_at") or 0.0)
                 return state
             return _empty_state()
@@ -200,6 +213,7 @@ def _load_state(context_key: str) -> dict:
             "last_interject_at": float(interject.get("last_at") or 0.0),
             "bot_message_ids": list(_bot_message_ids.get(context_key) or []),
             "poked_vincent": bool(_poked_vincent.get(context_key)),
+            "last_summary_at": float(_last_summary_at.get(context_key) or 0.0),
             "updated_at": float(_updated_at.get(context_key) or 0.0),
         }
 
@@ -227,6 +241,7 @@ def _save_state(context_key: str, state: dict) -> None:
         }
         _bot_message_ids[context_key] = list(state["bot_message_ids"])
         _poked_vincent[context_key] = bool(state.get("poked_vincent"))
+        _last_summary_at[context_key] = float(state.get("last_summary_at") or 0.0)
         _updated_at[context_key] = float(state.get("updated_at") or 0.0)
 
 
@@ -294,7 +309,8 @@ def _record_message(context_key: str, speaker: str, text: str,
     with _history_lock:
         state = _load_state(context_key)
         content = f"{speaker}：{text}" if speaker else text
-        state["history"].append({"role": "user", "name": speaker, "content": content})
+        state["history"].append({"role": "user", "name": speaker,
+                                 "content": content, "ts": time.time()})
         if count_interject:
             state["interject_count"] += 1
         _maybe_summarize(state)
@@ -309,7 +325,8 @@ def _append_assistant(context_key: str, text: str,
     with _history_lock:
         state = _load_state(context_key)
         state["history"].append(
-            {"role": "assistant", "name": "聊天的轉型正義", "content": text})
+            {"role": "assistant", "name": "聊天的轉型正義", "content": text,
+             "ts": time.time()})
         if reset_interject:
             state["interject_count"] = 0
         if mark_interject:
@@ -947,6 +964,93 @@ def poke_vincent():
         state["poked_vincent"] = True  # 只推一次，防重複呼叫
         _save_state(context_key, state)
         return {"ok": True, "pushed": True, **debug}
+
+
+def _recent_user_messages(history: list, since: float) -> list:
+    """近窗內群友（非機器人自己）的訊息；無 ts 的舊記錄視為舊，不算。"""
+    recent = []
+    for m in history or []:
+        if not isinstance(m, dict) or m.get("role") == "assistant":
+            continue
+        try:
+            ts = float(m.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if ts >= since:
+            recent.append(m)
+    return recent
+
+
+def ai_period_summary(context_key: str, recent: list) -> str:
+    """六小時總結內容：依近 6 小時聊天記錄簡短總結+歡迎/整頓一句。
+    AI 失敗用固定句（仍算總結，避免定時器重敲時反覆嘗試）。"""
+    summary = _load_memory(context_key)[0]
+    prompt = (
+        (f"【長期記憶摘要】\n{summary}\n\n" if summary else "")
+        + "【最近六小時群組聊天記錄——先逐行讀完，每行開頭是發話者】\n"
+        + _transcript(recent)
+        + "\n【聊天記錄結束】\n\n"
+        + "你是群組整頓者，現在自主跳出來做六小時總結："
+          "先用一兩句簡短總結大家這六小時聊了什麼、誰是什麼狀態，"
+          "再接一句歡迎還沒說話的人出來/整頓催促（例如點名沒講話的、"
+          "問大家真的這麼認為嗎）。"
+          "幽默搞笑不激進、不辱罵，口頭禪（好、你再想想、"
+          "你真的這麼認為嗎、用力）適時穿插不要硬塞，"
+          "小名稱偶爾才給、給了就只丟標籤一句不解釋。"
+          "不要提及宸綱或 Chang，不要說等本人確認。"
+          "只輸出要傳送的訊息，1-3 句。"
+    )
+    return _call_ai([{"role": "user", "content": prompt}]) or SUMMARY_FALLBACK
+
+
+@app.route("/summary", methods=["GET"])
+def period_summary():
+    """六小時總結：外部定時器每 6 小時敲一次。
+    掃所有群組記憶（C/R 開頭；個人聊天不總結），近 6 小時有群友
+    新訊息的群組 push 一句 AI 總結+歡迎/整頓並存歷史；
+    6 小時內已總結過（last_summary_at）跳過不重複。
+    需 ?token= 與環境變數 POKE_TOKEN 相符。
+    回傳只含計數（scanned/pushed/skipped_*），不洩漏內容與 group id。"""
+    token = request.args.get("token", "")
+    if not POKE_TOKEN or not hmac.compare_digest(token, POKE_TOKEN):
+        abort(403)
+    now = time.time()
+    since = now - SUMMARY_WINDOW_SECONDS
+    result = {"ok": True, "scanned": 0, "pushed": 0,
+              "skipped_recent_summary": 0, "skipped_no_new": 0,
+              "push_failed": 0}
+    # 全程持鎖，避免定時器重敲/併發呼叫時同群組重複總結
+    with _history_lock:
+        for context_key in _all_context_keys():
+            if context_key[:1] not in ("C", "R"):
+                continue  # 只總結群組/聊天室，個人聊天不 push
+            result["scanned"] += 1
+            try:
+                state = _load_state(context_key)
+            except Exception:
+                app.logger.exception("總結掃描讀狀態失敗，跳過一個群組")
+                continue
+            if now - float(state.get("last_summary_at") or 0.0) \
+                    < SUMMARY_WINDOW_SECONDS:
+                result["skipped_recent_summary"] += 1
+                continue
+            recent = _recent_user_messages(state.get("history") or [], since)
+            if not recent:
+                result["skipped_no_new"] += 1
+                continue
+            text = ai_period_summary(context_key, recent)
+            sent, sent_ids = push_text(context_key, text)
+            if not sent:
+                # push 失敗不標記，下次定時敲再試（不燒額度：失敗不計）
+                result["push_failed"] += 1
+                continue
+            _append_assistant(context_key, text, reset_interject=True)
+            _remember_bot_message_ids(context_key, sent_ids)
+            state = _load_state(context_key)
+            state["last_summary_at"] = time.time()
+            _save_state(context_key, state)
+            result["pushed"] += 1
+    return result
 
 
 @app.route("/", methods=["GET"])
