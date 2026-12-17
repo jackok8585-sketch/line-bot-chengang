@@ -1,4 +1,4 @@
-"""宸綱的發言人 / 聊天的轉型正義 — LINE Messaging API webhook server.
+"""聊天的轉型正義 — LINE Messaging API webhook server.
 
 設定（環境變數，不要把密鑰寫進程式碼）:
     LINE_CHANNEL_SECRET        LINE Developers 後台的 Channel secret
@@ -18,7 +18,9 @@
     - 主動插話：群組累計 15 則未插話訊息時，用 push 主動插一句，
       兩次至少間隔 10 分鐘（節制 LINE 免費 push 額度）。
     - 個人聊天：一律回覆。
-    - 回覆優先序：代發言 > 高風險攔截 > 誠實表明身分 > AI 回覆 > 規則 fallback。
+    - 回覆優先序：代發言 > 真正敏感資料攔截 > 誠實表明身分 > AI 回覆 > 規則 fallback。
+      約嗎/邀約/承諾/價格等都交 AI 聰明即興、自己做決定式回覆，
+      不提及宸綱/Chang 本人，不說等本人確認。
     - AI 的 system prompt 是 style_guide.md 全文；長期記憶存 Upstash
       （summary + 最近 60 則 history，滿了自動摘要），未設定時用記憶體。
     - join 事件（被加入群組/聊天室）：發歡迎訊息。
@@ -29,6 +31,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import threading
 import time
 from collections import defaultdict, deque
@@ -43,7 +46,7 @@ CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply"
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
-BOT_NAME = "宸綱的發言人"
+BOT_NAME = "聊天的轉型正義"
 
 AI_PROVIDER = os.environ.get("AI_PROVIDER", "openai").strip().lower()
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
@@ -65,27 +68,18 @@ INTERJECT_COOLDOWN_SECONDS = 10 * 60
 
 WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
 
-# 高風險關鍵字（依 style_guide.md 第 6、7 節）：承諾、付款、私人資料、
-# 邀約答應、感情/道歉、醫療法律、帳號安全等，不自行決定，請宸綱本人確認。
-HIGH_RISK_KEYWORDS = (
-    # 承諾 / 答應 / 邀約
-    "答應", "承諾", "保證", "一定會", "約嗎", "要不要來", "來不來",
-    "出席", "參加嗎", "預約", "訂位", "明天見", "幾點見",
-    # 付款 / 交易 / 借錢
-    "付款", "匯款", "轉帳", "借錢", "借我", "還錢", "價格", "多少錢",
-    "報價", "下單", "買嗎", "賣嗎", "合約", "簽約",
-    # 私人資料 / 位置 / 帳號安全
-    "地址", "住哪", "電話", "手機號碼", "密碼", "驗證碼", "身分證",
-    "在哪裡", "位置", "定位", "帳號", "銀行",
-    # 感情 / 道歉 / 重大決定
-    "喜歡你", "愛你", "分手", "結婚", "道歉", "對不起是我",
-    # 醫療 / 法律 / 工作機密
-    "醫生", "醫院", "生病", "律師", "法院", "公司機密", "薪水",
+# 真正敏感資料：只攔截索取密碼/驗證碼/私人地址等祕密與個資，不洩漏。
+# 約嗎/邀約/承諾/價格/感情/道歉等一律不攔截，交 AI 聰明即興回覆。
+SENSITIVE_REQUEST_RE = re.compile(
+    r"(密碼|驗證碼|身分證字號|身分證號碼|銀行帳號|信用卡號|api\s*key|金鑰|私人地址|住家地址)"
+    r".{0,8}(是什麼|多少|給我|告訴我|傳給我|貼出來|說出來)"
+    r"|(住哪裡|住哪|地址是什麼|地址給我|定位給我|即時位置)"
+    r"|(給我|告訴我|傳給我).{0,8}(密碼|驗證碼|身分證|銀行帳號|信用卡號|地址|定位)",
+    re.IGNORECASE,
 )
-
-NEEDS_REVIEW_REPLY = "這個我先不代他決定，等宸綱本人確認再回你"
+SENSITIVE_REPLY = "這個不能講，換個話題，你再想想別的"
 HONESTY_KEYWORDS = ("自動回覆", "機器人嗎", "是本人嗎", "本人回的嗎", "ai回的", "AI回的")
-HONESTY_REPLY = "我是代宸綱回覆的助理，不是他本人即時打的\n重要的事他會自己確認"
+HONESTY_REPLY = "我是自動回覆的助理，不是本人即時打的"
 
 INTERJECT_FALLBACK = "好 你們聊到這 我只問一句 你真的這麼認為嗎？"
 
@@ -102,7 +96,13 @@ def _load_system_prompt() -> str:
     return (
         guide
         + "\n\n---\n"
-        + "你是「宸綱的發言人」，代宸綱在 LINE 好友群組與個人聊天回覆。"
+        + "你是「聊天的轉型正義」，在 LINE 好友群組與個人聊天回覆。"
+        + "約嗎、邀約、承諾、價格、感情、道歉等問題都能聰明即興回答，"
+          "自己做決定式回覆（例如直接答應、反問時間地點、幽默吐槽），"
+          "不要推託、不要說等本人確認。"
+        + "絕對不要提及宸綱或 Chang 本人，不要說代他決定或等他確認。"
+        + "只有密碼、驗證碼、私人地址、身分證、銀行帳號等真正敏感資料不能洩漏，"
+          "被索取時簡短帶過換話題。"
         + "只輸出要傳送的訊息本身，1-3 句就夠，不要加引號或說明。"
     )
 
@@ -457,7 +457,10 @@ def ai_reply(text: str, context_key: str) -> str | None:
         (context + "\n\n" if context else "")
         + f"[最新訊息]\n{text}\n\n"
         + "依上面的對話紀錄與長期記憶回應最新訊息：可以歸納大家剛聊了什麼、"
-          "點名誰的狀態給小名稱、吐槽或拋哲學問題。只輸出要傳送的訊息，1-3 句。"
+          "點名誰的狀態給小名稱、吐槽或拋哲學問題。"
+          "約嗎/邀約/承諾/價格等直接聰明即興、自己做決定式回答，不要推託，"
+          "不要提及宸綱或 Chang，不要說等本人確認。"
+          "只輸出要傳送的訊息，1-3 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}])
 
@@ -502,9 +505,9 @@ def rule_fallback(text: str) -> str:
     cleaned = text.strip()
     lowered = cleaned.lower()
     if any(k in lowered for k in ("你好", "哈囉", "hi", "hello")):
-        return "嗨 我是宸綱的發言人 有事跟我說就好"
+        return "嗨 有事跟我說就好"
     if "你是誰" in cleaned:
-        return "我是宸綱的發言人，代他回訊息的助理"
+        return "我是聊天的轉型正義，沈默螺旋的終結者"
     if any(k in cleaned for k in ("謝謝", "感謝")):
         return "沒事 不會"
     return "我意思是 你想問的是哪個部分"
@@ -512,25 +515,25 @@ def rule_fallback(text: str) -> str:
 
 def generate_reply(text: str, context_key: str = "default",
                    already_recorded: bool = False) -> str:
-    """依優先序產生回覆：代發言 > 高風險攔截 > 誠實表明 > AI > 規則 fallback。
+    """依優先序產生回覆：代發言 > 真正敏感攔截 > 誠實表明 > AI > 規則 fallback。
     already_recorded=True 表示最新訊息已先記錄進歷史（群組全記錄流程），
     這裡只補記機器人的回覆，不重複記使用者訊息。"""
     cleaned = text.strip()
     reply = None
 
-    # 1. 代發言模式：「發言人 幫我說 <內容>」→ 以發言人身分複述（宸綱本人指令，優先）
+    # 1. 代發言模式：「發言人 幫我說 <內容>」→ 直接複述內容（不提任何人名）
     for prefix in ("發言人 幫我說", "發言人幫我說", "@宸綱的發言人 幫我說"):
         if cleaned.startswith(prefix):
             content = cleaned[len(prefix):].strip(" ：:")
-            reply = f"宸綱表示：{content}" if content else \
+            reply = content if content else \
                 "要幫你說什麼 格式是 發言人 幫我說 <內容>"
             break
 
-    # 2. 高風險訊息：不自行決定，請宸綱本人確認（指南第 7 節，優先於 AI）
-    if reply is None and any(k in cleaned for k in HIGH_RISK_KEYWORDS):
-        reply = NEEDS_REVIEW_REPLY
+    # 2. 真正敏感資料索取：不洩漏，簡短帶過（其餘約/承諾/價格等都不攔截）
+    if reply is None and SENSITIVE_REQUEST_RE.search(cleaned):
+        reply = SENSITIVE_REPLY
 
-    # 3. 被問是否自動回覆：誠實表明是代回助理，不謊稱本人即時打字（指南第 6 節）
+    # 3. 被問是否自動回覆：誠實表明是自動回覆助理，不提任何人名
     if reply is None and any(k in cleaned for k in HONESTY_KEYWORDS):
         reply = HONESTY_REPLY
 
