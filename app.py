@@ -793,10 +793,11 @@ def _call_ai(messages: list[dict]) -> str | None:
 
 
 def _context_block(context_key: str) -> str:
-    """餵給 Claude 的全部事實：現在時間、群組名單、記錄起訖、
-    長期摘要、帶時間與發話者的完整最近記錄。判斷與說法全交
-    Claude 依人格指南融會貫通，程式不下任何判斷。"""
-    summary, history = _load_memory(context_key)
+    """餵給 Claude 的全部事實：現在時間、群組名單、可真 tag 名單、
+    記錄起訖、長期摘要、帶時間與發話者的完整最近記錄。判斷與說法
+    全交 Claude 依人格指南融會貫通，程式不下任何判斷。"""
+    state = _load_state(context_key)
+    summary, history = state.get("summary") or "", state.get("history") or []
     stamps = []
     for m in history or []:
         if isinstance(m, dict):
@@ -806,8 +807,19 @@ def _context_block(context_key: str) -> str:
                 ts = 0.0
             if ts:
                 stamps.append(ts)
+    # 可真 tag 名單 = 已學到 userId 的成員顯示名稱（members values）；
+    # 顯示名稱可能與群組暱稱不同（如嘲凱的顯示名稱是 Roy），
+    # Claude 要 tag 就原樣寫 @顯示名稱，送出時才轉得成真 tag。
+    taggable = []
+    for name in (state.get("members") or {}).values():
+        name = str(name or "").strip()
+        if name and name not in ("群友", BOT_NAME) and name not in taggable:
+            taggable.append(name)
     facts = [f"現在時間：{_fmt_ts(time.time())}",
-             "群組名單：" + "、".join(SEED_ROSTER)]
+             "群組名單：" + "、".join(SEED_ROSTER),
+             "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")
+             + "（訊息中 @ 後面是 LINE 顯示名稱，可能與群組暱稱不同；"
+               "要 tag 就原樣寫 @顯示名稱）"]
     if stamps:
         facts.append(f"你的聊天記錄從 {_fmt_ts(min(stamps))} 開始，"
                      f"最新一則 {_fmt_ts(max(stamps))}；"
