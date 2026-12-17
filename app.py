@@ -36,9 +36,11 @@
       公魔、吃素的、嘲凱、Jack綱；機器人不算），另用 LINE API 取得
       成員 userId 清單（members/ids 分頁，失敗 fallback 已記錄 members），
       記錄每位成員最後發言時間 last_spoke；六小時總結與被要求
-      「現在就tag/點名/肅清」時，除了 Jack綱，程式組裝逐一 @名字
-      抓出近 6 小時沒說話（或從沒說過）的人，不靠 AI 自由發揮；
-      已知 userId 真 tag，未知 userId 先用 @名字 文字。
+      「現在就tag/點名/肅清」時，除了 Jack綱，程式先算出近 6 小時
+      沒說話（或從沒說過）的名單，再交 Claude 依人格指南即興生成
+      整段肅清點名（含逐一 @名字），程式只檢查名字都有出現、
+      缺的補上；AI 失敗才用固定句。已知 userId 真 tag，
+      未知 userId 先用 @名字 文字。
       /summary 加 force=1 可略過 6 小時防重複、立即肅清一次。
 """
 
@@ -612,9 +614,11 @@ def _silent_members(context_key: str, now: float | None = None,
     return silent
 
 def _rollcall_line(context_key: str, silent="unset") -> str:
-    """程式組裝肅清點名句：逐一 @名字 抓沉默者（不靠 AI；已知
-    userId 真 tag、未知文字 @，Jack綱 豁免）。沒人沉默就稱讚一句
-    不 tag。silent 可傳入已算好的 _silent_members 結果，避免重複同步。"""
+    """固定句型肅清點名——只當 AI 失敗/不可用時的 fallback，
+    平常由 ai_rollcall 交 Claude 即興生成整段。逐一 @名字 抓沉默者
+    （已知 userId 真 tag、未知文字 @，Jack綱 豁免）。沒人沉默就
+    稱讚一句不 tag。silent 可傳入已算好的 _silent_members 結果，
+    避免重複同步。"""
     if silent == "unset":
         silent = _silent_members(context_key)
     if silent is None:
@@ -623,6 +627,29 @@ def _rollcall_line(context_key: str, silent="unset") -> str:
         return "好 這六小時大家都有講話 整頓合格 用力"
     tags = " ".join(f"@{name}" for _uid, name, _last in silent[:100])
     return f"{tags} 六小時沒講話了 人在哪 出來說一聲 你再想想"
+
+
+def _ensure_rollcall_mentions(text: str, silent) -> str:
+    """檢查 AI 即興的肅清段落有沒有逐一 @ 到沉默名單每個人，
+    缺的把 @名字 補在段落後面（只補漏，不改 AI 寫的內容）。
+    名字有出現但沒加 @ 不算（沒 @ 就不是 tag）；@Vincent123
+    這種黏著英數的也不算 @Vincent。silent 為 None（拿不到名單）
+    時至少確保有 @All；沒人沉默就不補。"""
+    text = (text or "").strip()
+    if silent is None:
+        names = ["All"]
+    else:
+        names = []
+        for _uid, name, _last in silent[:100]:
+            name = str(name or "").strip()
+            if name and name not in names:
+                names.append(name)
+    missing = [name for name in names
+               if not re.search(rf"@{re.escape(name)}(?![A-Za-z0-9_])", text)]
+    if not missing:
+        return text
+    tags = " ".join(f"@{name}" for name in missing)
+    return f"{text} {tags}" if text else tags
 
 
 _ROLLCALL_RE = re.compile(
@@ -917,6 +944,53 @@ def ai_interject(context_key: str) -> str:
     return _call_ai([{"role": "user", "content": prompt}]) or INTERJECT_FALLBACK
 
 
+def ai_rollcall(context_key: str, silent="unset",
+                situation: str = "") -> str:
+    """肅清點名：程式只算沉默名單，整段話交 Claude 依人格指南即興
+    生成（含逐一 @名字），不要固定句型；程式只檢查名字都有出現、
+    缺的補上（_ensure_rollcall_mentions）。AI 失敗/未設定才用
+    固定句 _rollcall_line。silent 可傳入已算好的 _silent_members
+    結果，避免重複同步；situation 可補充情境（如被要求現在就 tag）。"""
+    if silent == "unset":
+        silent = _silent_members(context_key)
+    context = _context_block(context_key)
+    head = (context + "\n\n" if context else "") + "【情境】肅清點名時間"
+    if situation:
+        head += f"（{situation}）"
+    if silent is not None and not silent:
+        prompt = (
+            head + "，這六小時大家都有講話，沒人需要被抓出來。"
+            "照人格指南即興說一句整頓合格的話，1-2 句，不要 @ 任何人，"
+            "不要固定句型，依最近聊天內容變化說法。"
+        )
+    else:
+        if silent is None:
+            roster = "- @All（拿不到成員名單，只能這樣抓）"
+        else:
+            now = time.time()
+            lines = []
+            for _uid, name, last in silent[:100]:
+                if last:
+                    hours = max(6, int((now - last) // 3600))
+                    lines.append(f"- @{name}（約 {hours} 小時沒說話）")
+                else:
+                    lines.append(f"- @{name}（記錄裡從沒說過話）")
+            roster = "\n".join(lines)
+        prompt = (
+            head + "，下面這些人近六小時沒說話，要逐一抓出來：\n"
+            + roster + "\n\n"
+            "照人格指南，先讀完上面的聊天記錄，再即興生成整段肅清點名，"
+            "1-3 句。不要固定句型、不要照抄指南範例或你上一句的說法，"
+            "依最近聊天內容和這些人的狀態變化語氣與切入點。"
+            "必須把名單上每個 @名字 原樣逐一寫進段落裡，一個都不能漏，"
+            "不要用 @All 代替個別點名，也不要 @ 名單以外的人。"
+        )
+    text = _call_ai([{"role": "user", "content": prompt}])
+    if not text:
+        return _rollcall_line(context_key, silent=silent)
+    return _ensure_rollcall_mentions(text, silent)
+
+
 def maybe_interject(source: dict, context_key: str) -> bool:
     """達門檻且過冷卻才 push 插話。回傳是否已插話。push 失敗不影響記錄，
     但一樣歸零計數+記時間，避免每則訊息重試燒 push 額度。"""
@@ -1000,11 +1074,12 @@ def generate_reply(text: str, context_key: str = "default",
     if reply is None and any(k in cleaned for k in HONESTY_KEYWORDS):
         reply = HONESTY_REPLY
 
-    # 3.5 肅清/點名：程式組裝逐一 @名字 真 tag 沉默者，不靠 AI 自由發揮，
-    #     不要只 @All（固定名單逐一抓，Jack綱 豁免）
+    # 3.5 肅清/點名：程式算沉默名單（固定名單逐一抓，Jack綱 豁免），
+    #     整段交 Claude 即興生成含逐一 @名字，不要只 @All、不要固定句型；
+    #     程式只檢查名字都有出現、缺的補上，AI 失敗才用固定句
     if reply is None and context_key[:1] in ("C", "R") \
             and _is_rollcall_request(cleaned):
-        reply = _rollcall_line(context_key)
+        reply = ai_rollcall(context_key, situation="有人要求現在就肅清點名")
 
     # 4. AI 回覆（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
     if reply is None:
@@ -1285,28 +1360,60 @@ def _recent_user_messages(history: list, since: float) -> list:
     return recent
 
 
-def ai_period_summary(context_key: str, recent: list) -> str:
-    """六小時總結：依近 6 小時記錄總結+歡迎一句。人格全在指南；
-    沉默者個別 tag 由程式附上，這裡不要自己 tag 人。AI 失敗用固定句。"""
+def ai_period_summary(context_key: str, recent: list, silent="unset") -> str:
+    """六小時總結+肅清：依近 6 小時記錄，交 Claude 照人格指南即興
+    生成整段（總結+歡迎+逐一 @名字 點名沉默者），不要固定句型；
+    程式只檢查沉默名單名字都有出現、缺的補上。AI 失敗才用
+    固定總結句+固定點名句。silent 可傳入已算好的 _silent_members
+    結果；沒傳就只做總結不點名（舊呼叫相容）。"""
     summary = _load_memory(context_key)[0]
     prompt = (
         (f"【長期記憶摘要】\n{summary}\n\n" if summary else "")
         + "【最近六小時群組聊天記錄——先逐行讀完，每行開頭是發話者】\n"
         + _transcript(recent)
         + "\n【聊天記錄結束】\n\n"
-        + "【情境】六小時總結時間，照人格指南做總結+歡迎，1-3 句，"
-          "不要自己 @ 任何人（沉默者點名由系統附上）。"
     )
-    return _call_ai([{"role": "user", "content": prompt}]) or SUMMARY_FALLBACK
+    if silent == "unset" or (silent is not None and not silent):
+        prompt += ("【情境】六小時總結時間，照人格指南即興做總結+歡迎，"
+                   "1-3 句，不要固定句型，不要 @ 任何人。")
+        return _call_ai([{"role": "user", "content": prompt}]) \
+            or SUMMARY_FALLBACK
+    if silent is None:
+        roster = "- @All（拿不到成員名單，只能這樣抓）"
+    else:
+        now = time.time()
+        lines = []
+        for _uid, name, last in silent[:100]:
+            if last:
+                hours = max(6, int((now - last) // 3600))
+                lines.append(f"- @{name}（約 {hours} 小時沒說話）")
+            else:
+                lines.append(f"- @{name}（記錄裡從沒說過話）")
+        roster = "\n".join(lines)
+    prompt += (
+        "【情境】六小時總結+肅清時間，下面這些人近六小時沒說話，"
+        "要逐一抓出來：\n" + roster + "\n\n"
+        "照人格指南即興生成整段：先依記錄總結+歡迎，再自然接到肅清點名，"
+        "共 2-4 句。不要固定句型、不要照抄指南範例或你上一句的說法，"
+        "依最近聊天內容和這些人的狀態變化語氣與切入點。"
+        "必須把名單上每個 @名字 原樣逐一寫進段落裡，一個都不能漏，"
+        "不要用 @All 代替個別點名，也不要 @ 名單以外的人。"
+    )
+    text = _call_ai([{"role": "user", "content": prompt}])
+    if not text:
+        return SUMMARY_FALLBACK + "\n" + _rollcall_line(context_key,
+                                                         silent=silent)
+    return _ensure_rollcall_mentions(text, silent)
 
 
 @app.route("/summary", methods=["GET"])
 def period_summary():
     """六小時總結+肅清：外部定時器每 6 小時敲一次。
     掃所有群組記憶（C/R 開頭；個人聊天不總結），近 6 小時有群友
-    新訊息的群組 push AI 總結+歡迎，並由程式組裝逐一 @名字 真 tag
-    超過 6 小時沒說話（或從沒說過）的成員（固定名單 SEED_ROSTER，
-    Jack綱 豁免）；整群近 6 小時都沒新訊息時只 push 肅清點名。
+    新訊息的群組 push Claude 即興整段（總結+歡迎+逐一 @名字 真 tag
+    超過 6 小時沒說話（或從沒說過）的成員，固定名單 SEED_ROSTER，
+    Jack綱 豁免；程式只檢查名字都有出現、缺的補上，AI 失敗才用
+    固定句）；整群近 6 小時都沒新訊息時只 push 即興肅清點名。
     6 小時內已總結過（last_summary_at）跳過不重複；加 force=1
     略過此防重複、立即肅清一次（仍更新 last_summary_at）。
     需 ?token= 與環境變數 POKE_TOKEN 相符。
@@ -1336,8 +1443,9 @@ def period_summary():
                 result["skipped_recent_summary"] += 1
                 continue
             recent = _recent_user_messages(state.get("history") or [], since)
-            # 肅清點名程式組裝：逐一 @名字 tag 沉默者，不靠 AI；
-            # 沒人沉默（回稱讚句）且又有新訊息時只發總結不附點名
+            # 程式只算沉默名單；整段交 Claude 即興生成含逐一 @名字，
+            # 缺的名字程式補上，AI 失敗才用固定句。沒人沉默且有
+            # 新訊息時只發總結不點名
             silent = _silent_members(context_key, now=now)
             if not recent and silent is not None and not silent:
                 # 沒新訊息、也沒沉默者可點名：不 push
@@ -1345,12 +1453,11 @@ def period_summary():
                 result["skipped_no_new"] += 1
                 continue
             if recent:
-                text = ai_period_summary(context_key, recent)
-                if silent is None or silent:
-                    text = text + "\n" + _rollcall_line(context_key, silent=silent)
+                text = ai_period_summary(context_key, recent, silent=silent)
             else:
-                # 整群沉默：只肅清點名，不做 AI 總結
-                text = _rollcall_line(context_key, silent=silent)
+                # 整群沉默：只即興肅清點名，不做總結
+                text = ai_rollcall(context_key, silent=silent,
+                                   situation="六小時肅清，整群都沒新訊息")
             sent, sent_ids = push_text(context_key, text)
             if not sent:
                 # push 失敗不標記，下次定時敲再試（不燒額度：失敗不計）
