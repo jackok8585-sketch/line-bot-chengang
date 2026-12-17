@@ -123,7 +123,9 @@ def _load_system_prompt() -> str:
           "不要反問記錄裡已經寫明的內容。"
         + "只有密碼、驗證碼、私人地址、身分證、銀行帳號等真正敏感資料不能洩漏，"
           "被索取時簡短帶過換話題。"
-        + "只輸出要傳送的訊息本身，1-3 句就夠，不要加引號或說明。"
+        + "點名某人時用 @他的顯示名稱（例如 @Vincent），系統會轉成真的 tag；"
+        "要叫全群就用 @All。不要自己編不存在的名字。"
+        "只輸出要傳送的訊息本身，1-3 句就夠，不要加引號或說明。"
     )
 
 
@@ -143,6 +145,7 @@ _bot_message_ids: dict[str, list] = {}  # context_key -> 最近 bot 訊息 id（
 _poked_vincent: dict[str, bool] = {}  # context_key -> /poke-vincent 是否已推過
 _last_summary_at: dict[str, float] = {}  # context_key -> 上次六小時總結時間
 _updated_at: dict[str, float] = {}  # context_key -> 最後更新時間（記憶體 fallback）
+_members: dict[str, dict] = {}  # context_key -> {userId: displayName}（記憶體 fallback）
 BOT_MESSAGE_IDS_MAX = 50  # 每群組保留最近 50 個 bot 訊息 id
 
 # 發話者顯示名稱快取：userId -> (displayName, 過期時間戳)
@@ -173,7 +176,7 @@ def _empty_state() -> dict:
     return {"summary": "", "history": [], "interject_count": 0,
             "last_interject_at": 0.0, "bot_message_ids": [],
             "poked_vincent": False, "last_summary_at": 0.0,
-            "updated_at": 0.0}
+            "updated_at": 0.0, "members": {}}
 
 
 def _load_state(context_key: str) -> dict:
@@ -200,6 +203,9 @@ def _load_state(context_key: str) -> dict:
                 state["poked_vincent"] = bool(data.get("poked_vincent"))
                 state["last_summary_at"] = float(data.get("last_summary_at") or 0.0)
                 state["updated_at"] = float(data.get("updated_at") or 0.0)
+                mem = data.get("members") or {}
+                state["members"] = {str(k): str(v) for k, v in mem.items()
+                                     if k and v} if isinstance(mem, dict) else {}
                 return state
             return _empty_state()
         except Exception:
@@ -215,6 +221,7 @@ def _load_state(context_key: str) -> dict:
             "poked_vincent": bool(_poked_vincent.get(context_key)),
             "last_summary_at": float(_last_summary_at.get(context_key) or 0.0),
             "updated_at": float(_updated_at.get(context_key) or 0.0),
+            "members": dict(_members.get(context_key) or {}),
         }
 
 
@@ -243,6 +250,7 @@ def _save_state(context_key: str, state: dict) -> None:
         _poked_vincent[context_key] = bool(state.get("poked_vincent"))
         _last_summary_at[context_key] = float(state.get("last_summary_at") or 0.0)
         _updated_at[context_key] = float(state.get("updated_at") or 0.0)
+        _members[context_key] = dict(state.get("members") or {})
 
 
 def _load_memory(context_key: str) -> tuple[str, list[dict]]:
@@ -304,10 +312,12 @@ def _maybe_summarize(state: dict) -> None:
 
 
 def _record_message(context_key: str, speaker: str, text: str,
-                    count_interject: bool = False) -> dict:
+                    count_interject: bool = False, user_id: str = "") -> dict:
     """默默記錄一則群友/對方訊息（不回覆）。回傳更新後狀態。"""
     with _history_lock:
         state = _load_state(context_key)
+        if user_id and speaker and speaker != "群友":
+            state.setdefault("members", {})[str(user_id)] = speaker
         content = f"{speaker}：{text}" if speaker else text
         state["history"].append({"role": "user", "name": speaker,
                                  "content": content, "ts": time.time()})
@@ -360,6 +370,17 @@ def _is_quoted_bot_message(context_key: str, message: dict) -> bool:
     if not quoted_id:
         return False
     return str(quoted_id) in _load_state(context_key)["bot_message_ids"]
+
+
+def _remember_member(context_key: str, user_id: str, name: str) -> None:
+    """存群組成員 userId↔displayName，供之後 textV2 真 tag。"""
+    if not context_key or not user_id or not name or name == "群友":
+        return
+    with _history_lock:
+        state = _load_state(context_key)
+        if state.setdefault("members", {}).get(str(user_id)) != name:
+            state["members"][str(user_id)] = name
+            _save_state(context_key, state)
 
 
 def get_display_name(source: dict) -> str:
@@ -416,8 +437,78 @@ def _sent_message_ids(resp) -> list:
     return [str(m["id"]) for m in sent if isinstance(m, dict) and m.get("id")]
 
 
-def reply_text(reply_token: str, text: str) -> list:
-    """用 replyToken 回覆一則文字訊息。回傳 sentMessages id 清單。"""
+
+_MENTION_ALL_ALIASES = ("群組各位", "所有人", "All", "all", "ALL", "大家", "各位")
+
+
+def _build_text_message(text: str, context_key: str = "") -> dict:
+    """把文字裡的 @名字 / @All 轉成 LINE textV2 真 tag。
+
+    名字對照該群組狀態 members（userId↔displayName，從每則訊息累積）；
+    @All/@群組各位/@所有人/@大家/@各位 轉 mentionee type=all。
+    只有群組/聊天室（context C/R 開頭）能 mention；個人聊天或沒有
+    可轉的 @ 時回一般 text。textV2 的 { } 是控制字元，一般文字裡的
+    大括號要跳脫成 {{ }}。placeholder key 只用英數底線，每個 key
+    都至少被引用一次（LINE 規則）。"""
+    text = (text or "")[:5000]
+    if not context_key or context_key[:1] not in ("C", "R") or "@" not in text:
+        return {"type": "text", "text": text}
+    try:
+        members = _load_state(context_key).get("members") or {}
+    except Exception:
+        members = {}
+    # 名字 -> userId（同名取最後存的）；長名字優先，避免短名吃掉長名
+    name_to_id = {}
+    for uid, name in members.items():
+        if name and name != "群友":
+            name_to_id[str(name)] = str(uid)
+    candidates = [(alias, None) for alias in _MENTION_ALL_ALIASES]
+    candidates += [(name, uid) for name, uid in name_to_id.items()]
+    candidates.sort(key=lambda c: len(c[0]), reverse=True)
+
+    out, substitution, keys = [], {}, {}
+    i = 0
+    while i < len(text):
+        if text[i] == "@":
+            hit = None
+            for name, uid in candidates:
+                if not text.startswith(name, i + 1):
+                    continue
+                end = i + 1 + len(name)
+                # 英數結尾的名字後面接英數/底線，代表是另一個字，不算 tag
+                if name[-1:].isascii() and name[-1:].isalnum() \
+                        and end < len(text) and (text[end].isascii()
+                                                 and (text[end].isalnum()
+                                                      or text[end] == "_")):
+                    continue
+                hit = (name, uid, end)
+                break
+            if hit:
+                name, uid, end = hit
+                cache_key = uid or "__all__"
+                if cache_key not in keys:
+                    key = "everyone" if uid is None else f"user{len(keys) + 1}"
+                    keys[cache_key] = key
+                    substitution[key] = {
+                        "type": "mention",
+                        "mentionee": ({"type": "all"} if uid is None else
+                                      {"type": "user", "userId": uid}),
+                    }
+                out.append("{" + keys[cache_key] + "}")
+                i = end
+                continue
+        ch = text[i]
+        out.append("{{" if ch == "{" else "}}" if ch == "}" else ch)
+        i += 1
+    if not substitution:
+        return {"type": "text", "text": text}
+    return {"type": "textV2", "text": "".join(out)[:5000],
+            "substitution": substitution}
+
+
+def reply_text(reply_token: str, text: str, context_key: str = "") -> list:
+    """用 replyToken 回覆一則文字訊息（@名字/@All 轉 textV2 真 tag）。
+    回傳 sentMessages id 清單。"""
     if not CHANNEL_ACCESS_TOKEN or not reply_token:
         app.logger.warning("缺少 access token 或 replyToken，略過回覆")
         return []
@@ -430,7 +521,7 @@ def reply_text(reply_token: str, text: str) -> list:
             },
             json={
                 "replyToken": reply_token,
-                "messages": [{"type": "text", "text": text[:5000]}],
+                "messages": [_build_text_message(text, context_key)],
             },
             timeout=10,
         )
@@ -443,8 +534,9 @@ def reply_text(reply_token: str, text: str) -> list:
     return _sent_message_ids(resp)
 
 
-def push_text(to: str, text: str) -> tuple:
-    """用 push message 主動發一則文字（計入 LINE push 額度）。
+def push_text(to: str, text: str, context_key: str = "") -> tuple:
+    """用 push message 主動發一則文字（計入 LINE push 額度；
+    @名字/@All 轉 textV2 真 tag，context 預設就是 push 目標群組）。
     回傳 (是否成功, sentMessages id 清單)。"""
     if not CHANNEL_ACCESS_TOKEN or not to:
         app.logger.warning("缺少 access token 或 push 目標，略過插話")
@@ -456,7 +548,8 @@ def push_text(to: str, text: str) -> tuple:
                 "Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}",
                 "Content-Type": "application/json",
             },
-            json={"to": to, "messages": [{"type": "text", "text": text[:5000]}]},
+            json={"to": to,
+                  "messages": [_build_text_message(text, context_key or to)]},
             timeout=10,
         )
     except Exception:
@@ -604,6 +697,8 @@ def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
           "不要加解釋、不要「又來了」、不要接著長篇。"
           "約嗎/邀約/承諾/價格等直接聰明即興、自己做決定式回答，不要推託，"
           "不要提及宸綱或 Chang，不要說等本人確認。"
+          "點名某人時用 @他的顯示名稱（例如 @Vincent），系統會轉成真的 tag；"
+          "整頓催全群、叫沒講話的人出來時用 @All 真的 tag 全群。"
           "只輸出要傳送的訊息，1-3 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}])
@@ -622,6 +717,7 @@ def ai_interject(context_key: str) -> str:
           "真的給時就只輸出短短一句標籤本身（例如「變態Roy」），"
           "不要加解釋、不要「又來了」、不要接著長篇。"
           "強勢直接但不辱罵，口頭禪適時穿插不要硬塞。"
+          "點名某人用 @他的顯示名稱，催全群用 @All，系統會轉成真的 tag。"
           "只輸出要傳送的訊息，1-2 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) or INTERJECT_FALLBACK
@@ -651,7 +747,7 @@ def maybe_interject(source: dict, context_key: str) -> bool:
 
 
 KICK_REPLY = ("踢人我沒權限啦 LINE沒給我這把刀 "
-              "但整頓可以 沒講話的自己出來 不要等我點名")
+              "但整頓可以 @All 沒講話的自己出來 不要等我點名")
 
 
 def rule_fallback(text: str, context_key: str = "",
@@ -788,7 +884,18 @@ def handle_event(event: dict) -> None:
         speaker = get_display_name(source) if is_group else ""
         record_text = text + "（引用了上面一則訊息）" if quoted else text
         _record_message(context_key, speaker, record_text,
-                        count_interject=is_group and not triggered)
+                        count_interject=is_group and not triggered,
+                        user_id=source.get("userId") or "" if is_group else "")
+        if is_group:
+            # 被 tag 的人也存 userId↔名字（之後機器人才能反過來 tag 他，
+            # 就算他本人還沒說過話）
+            for mentionee in ((message.get("mention") or {})
+                              .get("mentionees") or []):
+                mid = mentionee.get("userId") or ""
+                if mid and not mentionee.get("isSelf"):
+                    msrc = dict(source, userId=mid)
+                    _remember_member(context_key, mid,
+                                     get_display_name(msrc))
 
         if triggered:
             # 個人聊天一律回；群組被 @ 或提到「發言人」/「轉型正義」才回，
@@ -802,7 +909,7 @@ def handle_event(event: dict) -> None:
                 app.logger.exception("產生回覆失敗，用規則 fallback")
                 reply = rule_fallback(text, context_key=context_key,
                                       mention_only=mention_only)
-            sent_ids = reply_text(reply_token, reply)
+            sent_ids = reply_text(reply_token, reply, context_key=context_key)
             _remember_bot_message_ids(context_key, sent_ids)
         elif is_group:
             # 沒被叫到：只記錄，聊太熱鬧（達門檻+過冷卻）才主動插一句
@@ -952,7 +1059,8 @@ def poke_vincent():
               "又補一句「白痴」。你現在主動回他一句聰明回嗆："
               "先承認剛剛沒看聊天記錄、現在看完了（知道被罵垃圾Ai），"
               "幽默不激進、不辱罵、不提宸綱或 Chang，"
-              "口頭禪適時穿插。只輸出要傳送的訊息，1-2 句。"
+              "口頭禪適時穿插。開頭用 @Vincent 真的 tag 他。"
+              "只輸出要傳送的訊息，1-2 句。"
         )
         text = _call_ai([{"role": "user", "content": prompt}]) or POKE_VINCENT_FALLBACK
         sent, sent_ids = push_text(context_key, text)
@@ -998,6 +1106,8 @@ def ai_period_summary(context_key: str, recent: list) -> str:
           "你真的這麼認為嗎、用力）適時穿插不要硬塞，"
           "小名稱偶爾才給、給了就只丟標籤一句不解釋。"
           "不要提及宸綱或 Chang，不要說等本人確認。"
+          "點名某人用 @他的顯示名稱，歡迎/催沒講話的人出來用 @All，"
+          "系統會轉成真的 tag。"
           "只輸出要傳送的訊息，1-3 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) or SUMMARY_FALLBACK
