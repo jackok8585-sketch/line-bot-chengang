@@ -32,11 +32,14 @@
       掃所有群組記憶，近 6 小時有新訊息的群組 push 一句 AI 總結+
       歡迎/整頓；6 小時內已總結過的群組不重複。歷史每則帶 ts 時間戳，
       舊記錄無 ts 視為舊訊息（不觸發總結）。
-    - 肅清/點名個別 tag：用 LINE API 取得群組成員 userId 清單
-      （members/ids 分頁，失敗 fallback 已記錄 members），記錄每位成員
-      最後發言時間 last_spoke；六小時總結與被要求「現在就tag/點名/肅清」
-      時，程式組裝逐一 @名字 真 tag 超過 6 小時沒說話（或從沒說過）
-      的成員，不靠 AI 自由發揮；@All 只在拿不到成員清單時用。
+    - 肅清/點名個別 tag：群組固定名單 SEED_ROSTER（Vincent、亞斯伯、
+      公魔、吃素的、嘲凱、Jack綱；機器人不算），另用 LINE API 取得
+      成員 userId 清單（members/ids 分頁，失敗 fallback 已記錄 members），
+      記錄每位成員最後發言時間 last_spoke；六小時總結與被要求
+      「現在就tag/點名/肅清」時，除了 Jack綱，程式組裝逐一 @名字
+      抓出近 6 小時沒說話（或從沒說過）的人，不靠 AI 自由發揮；
+      已知 userId 真 tag，未知 userId 先用 @名字 文字。
+      /summary 加 force=1 可略過 6 小時防重複、立即肅清一次。
 """
 
 import base64
@@ -88,6 +91,13 @@ SILENCE_WINDOW_SECONDS = SUMMARY_WINDOW_SECONDS
 MEMBERS_SYNC_INTERVAL_SECONDS = 3600
 
 WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
+
+# 群組固定名單（使用者提供，機器人「聊天的轉型正義」不算）。
+# LINE members/ids 可能 403 拿不到全員，肅清先以這份名單為準逐一檢查；
+# 已知 userId（說過話/被 tag 過）真 tag，未知先 @名字 文字。
+SEED_ROSTER = ("Vincent", "亞斯伯", "公魔", "吃素的", "嘲凱", "Jack綱")
+# 肅清豁免：Jack綱 不抓出來 tag（其他人近 6 小時沒說話就逐一抓）。
+ROLLCALL_EXEMPT_NAMES = frozenset({"Jack綱"})
 
 # 真正敏感資料：只攔截索取密碼/驗證碼/私人地址等祕密與個資，不洩漏。
 # 約嗎/邀約/承諾/價格/感情/道歉等一律不攔截，交 AI 聰明即興回覆。
@@ -549,14 +559,17 @@ def _history_speakers(state: dict) -> dict[str, float]:
 
 def _silent_members(context_key: str, now: float | None = None,
                     window: float = SILENCE_WINDOW_SECONDS,
-                    sync: bool = True) -> list | None:
-    """超過 window 秒沒說話（或從沒說過）的成員 [(userId, name, last_ts)]，
-    沉默最久的排前面。先同步成員清單；members/ids 失敗（如 403）時
-    fallback 已知 members，再補聊天記錄出現過但不在 members 的發話者
-    （無 userId，userId 為 ""，點名時只能 @名字 文字、無法真 tag）。
-    拿不到完整清單又找不到任何沉默者時回 None（呼叫端用 @All，
-    不能誤判「大家都有講話」而完全不點名——已知 members 可能只有
-    剛發言的人）。last_spoke 缺值時用聊天記錄同名發言 ts 補。"""
+                    sync: bool = True) -> list:
+    """近 window 秒沒說話（或從沒說過）的人 [(userId, name, last_ts)]，
+    沉默最久的排前面（同樣久依 SEED_ROSTER 名單順序）。
+
+    檢查對象以固定名單 SEED_ROSTER 為準，再補已知 members 與聊天記錄
+    出現過的發話者；Jack綱（ROLLCALL_EXEMPT_NAMES）與機器人不抓。
+    已知 userId 的人 userId 帶值（點名時真 tag），還不知道 userId 的
+    固定名單成員 userId 為 ""（點名時 @名字 文字，等他說話/被 tag
+    過學到 userId 後自動變真 tag）。最後發言時間取 last_spoke 與
+    聊天記錄同名發言 ts 的較新者。名單固定已知，不再回 None/@All：
+    沒人沉默就回 []。"""
     now = time.time() if now is None else now
     if sync:
         _sync_group_members(context_key, force=True)
@@ -564,35 +577,44 @@ def _silent_members(context_key: str, now: float | None = None,
     members = state.get("members") or {}
     last_spoke = state.get("last_spoke") or {}
     history_last_by_name = _history_speakers(state)
-    silent = []
+
+    # 名字 -> (userId, 最後發言 ts)：同名多個 userId 取最後發言較新者
+    by_name: dict[str, tuple[str, float]] = {}
     for uid, name in members.items():
+        name = str(name or "").strip()
         if not name or name == "群友" or name == BOT_NAME:
             continue
         try:
             last = float(last_spoke.get(str(uid)) or 0.0)
         except (TypeError, ValueError):
             last = 0.0
-        last = max(last, history_last_by_name.get(str(name), 0.0))
-        if now - last > window:
-            silent.append((str(uid), str(name), last))
-    known_names = {str(n) for n in members.values()}
-    for name, last in history_last_by_name.items():
-        if name not in known_names and now - last > window:
-            silent.append(("", name, last))
-    silent.sort(key=lambda s: (s[2], s[1]))
-    if silent:
-        return silent
-    # 沒找到沉默者：只有確定拿到完整成員清單（200）才代表大家都有講話；
-    # API 失敗時已知名單不完整，回 None 讓呼叫端 @All 肅清。
-    if int(state.get("members_ids_status") or 0) == 200 and members:
-        return []
-    return None
+        last = max(last, history_last_by_name.get(name, 0.0))
+        if name not in by_name or last > by_name[name][1]:
+            by_name[name] = (str(uid), last)
 
+    # 候選：固定名單優先，其次已知 members / 歷史發話者（名單外的人也抓）
+    candidates = list(SEED_ROSTER)
+    for name in list(by_name) + list(history_last_by_name):
+        if name not in candidates:
+            candidates.append(name)
+
+    roster_order = {name: i for i, name in enumerate(SEED_ROSTER)}
+    silent = []
+    for name in candidates:
+        if name in ROLLCALL_EXEMPT_NAMES or name == BOT_NAME:
+            continue
+        uid, last = by_name.get(name, ("", 0.0))
+        last = max(last, history_last_by_name.get(name, 0.0))
+        if now - last > window:
+            silent.append((uid, name, last))
+    silent.sort(key=lambda s: (s[2], roster_order.get(s[1], len(SEED_ROSTER)),
+                               s[1]))
+    return silent
 
 def _rollcall_line(context_key: str, silent="unset") -> str:
-    """程式組裝肅清點名句：逐一 @名字 真 tag 沉默者（不靠 AI）。
-    拿不到成員清單才 @All；沒人沉默就稱讚一句不 tag。
-    silent 可傳入已算好的 _silent_members 結果，避免重複同步。"""
+    """程式組裝肅清點名句：逐一 @名字 抓沉默者（不靠 AI；已知
+    userId 真 tag、未知文字 @，Jack綱 豁免）。沒人沉默就稱讚一句
+    不 tag。silent 可傳入已算好的 _silent_members 結果，避免重複同步。"""
     if silent == "unset":
         silent = _silent_members(context_key)
     if silent is None:
@@ -932,7 +954,7 @@ def rule_fallback(text: str, context_key: str = "",
         except Exception:
             recent = ""
         if "踢" in cleaned or any(k in recent for k in ("踢出", "踢人", "踢掉")):
-            # 踢不了人，改個別 tag 沉默者整頓（拿不到清單才 @All）
+            # 踢不了人，改依固定名單個別 tag 沉默者整頓（Jack綱 豁免）
             if context_key[:1] in ("C", "R"):
                 return KICK_REPLY + " " + _rollcall_line(context_key)
             return KICK_REPLY
@@ -979,7 +1001,7 @@ def generate_reply(text: str, context_key: str = "default",
         reply = HONESTY_REPLY
 
     # 3.5 肅清/點名：程式組裝逐一 @名字 真 tag 沉默者，不靠 AI 自由發揮，
-    #     不要只 @All（拿不到成員清單時 _rollcall_line 才用 @All）
+    #     不要只 @All（固定名單逐一抓，Jack綱 豁免）
     if reply is None and context_key[:1] in ("C", "R") \
             and _is_rollcall_request(cleaned):
         reply = _rollcall_line(context_key)
@@ -1283,19 +1305,21 @@ def period_summary():
     """六小時總結+肅清：外部定時器每 6 小時敲一次。
     掃所有群組記憶（C/R 開頭；個人聊天不總結），近 6 小時有群友
     新訊息的群組 push AI 總結+歡迎，並由程式組裝逐一 @名字 真 tag
-    超過 6 小時沒說話（或從沒說過）的成員（@All 只在拿不到成員
-    清單時用）；整群近 6 小時都沒新訊息時只 push 肅清點名。
-    6 小時內已總結過（last_summary_at）跳過不重複。
+    超過 6 小時沒說話（或從沒說過）的成員（固定名單 SEED_ROSTER，
+    Jack綱 豁免）；整群近 6 小時都沒新訊息時只 push 肅清點名。
+    6 小時內已總結過（last_summary_at）跳過不重複；加 force=1
+    略過此防重複、立即肅清一次（仍更新 last_summary_at）。
     需 ?token= 與環境變數 POKE_TOKEN 相符。
-    回傳只含計數（scanned/pushed/skipped_*），不洩漏內容與 group id。"""
+    回傳只含計數（scanned/pushed/skipped_*/force），不洩漏內容與 group id。"""
     token = request.args.get("token", "")
     if not POKE_TOKEN or not hmac.compare_digest(token, POKE_TOKEN):
         abort(403)
+    force = request.args.get("force", "").strip().lower() in ("1", "true", "yes")
     now = time.time()
     since = now - SUMMARY_WINDOW_SECONDS
     result = {"ok": True, "scanned": 0, "pushed": 0,
               "skipped_recent_summary": 0, "skipped_no_new": 0,
-              "push_failed": 0}
+              "push_failed": 0, "force": force}
     # 全程持鎖，避免定時器重敲/併發呼叫時同群組重複總結
     with _history_lock:
         for context_key in _all_context_keys():
@@ -1307,7 +1331,7 @@ def period_summary():
             except Exception:
                 app.logger.exception("總結掃描讀狀態失敗，跳過一個群組")
                 continue
-            if now - float(state.get("last_summary_at") or 0.0) \
+            if not force and now - float(state.get("last_summary_at") or 0.0) \
                     < SUMMARY_WINDOW_SECONDS:
                 result["skipped_recent_summary"] += 1
                 continue
@@ -1317,7 +1341,7 @@ def period_summary():
             silent = _silent_members(context_key, now=now)
             if not recent and silent is not None and not silent:
                 # 沒新訊息、也沒沉默者可點名：不 push
-                # （拿不到清單 silent=None 時走下面 @All 肅清）
+                # （force=1 時也一樣：有沉默者就立即肅清）
                 result["skipped_no_new"] += 1
                 continue
             if recent:
