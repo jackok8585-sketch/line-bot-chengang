@@ -9,7 +9,7 @@
                                anthropic: claude-haiku-4-5
     UPSTASH_REDIS_REST_URL     選填，長期記憶（未設定用記憶體，重啟清空）
     UPSTASH_REDIS_REST_TOKEN   選填，Upstash Redis REST token
-    POKE_TOKEN                 選填，/poke-vincent 與 /summary 端點驗證 token
+    POKE_TOKEN                 選填，/poke-vincent、/summary、/debug 端點驗證 token
 
 行為:
     - 驗證 X-Line-Signature，驗證失敗回 400。
@@ -147,6 +147,7 @@ _updated_at: dict[str, float] = {}  # context_key -> 最後更新時間（記憶
 _members: dict[str, dict] = {}  # context_key -> {userId: displayName}（記憶體 fallback）
 _last_spoke: dict[str, dict] = {}  # context_key -> {userId: 最後發言 ts}（記憶體 fallback）
 _members_synced_at: dict[str, float] = {}  # context_key -> 成員清單上次同步時間
+_members_ids_status: dict[str, int] = {}  # context_key -> members/ids API 最近狀態碼（0=未呼叫/例外）
 BOT_MESSAGE_IDS_MAX = 50  # 每群組保留最近 50 個 bot 訊息 id
 
 # 發話者顯示名稱快取：userId -> (displayName, 過期時間戳)
@@ -178,7 +179,7 @@ def _empty_state() -> dict:
             "last_interject_at": 0.0, "bot_message_ids": [],
             "poked_vincent": False, "last_summary_at": 0.0,
             "updated_at": 0.0, "members": {}, "last_spoke": {},
-            "members_synced_at": 0.0}
+            "members_synced_at": 0.0, "members_ids_status": 0}
 
 
 def _load_state(context_key: str) -> dict:
@@ -218,6 +219,11 @@ def _load_state(context_key: str) -> dict:
                             continue
                 state["members_synced_at"] = float(
                     data.get("members_synced_at") or 0.0)
+                try:
+                    state["members_ids_status"] = int(
+                        data.get("members_ids_status") or 0)
+                except (TypeError, ValueError):
+                    state["members_ids_status"] = 0
                 return state
             return _empty_state()
         except Exception:
@@ -237,6 +243,8 @@ def _load_state(context_key: str) -> dict:
             "last_spoke": dict(_last_spoke.get(context_key) or {}),
             "members_synced_at": float(
                 _members_synced_at.get(context_key) or 0.0),
+            "members_ids_status": int(
+                _members_ids_status.get(context_key) or 0),
         }
 
 
@@ -269,6 +277,8 @@ def _save_state(context_key: str, state: dict) -> None:
         _last_spoke[context_key] = dict(state.get("last_spoke") or {})
         _members_synced_at[context_key] = float(
             state.get("members_synced_at") or 0.0)
+        _members_ids_status[context_key] = int(
+            state.get("members_ids_status") or 0)
 
 
 def _load_memory(context_key: str) -> tuple[str, list[dict]]:
@@ -440,13 +450,12 @@ def get_display_name(source: dict) -> str:
     return name
 
 
-def _fetch_group_member_ids(context_key: str) -> list | None:
-    """用 LINE API 取得群組/聊天室成員 userId 清單（分頁 continuation）。
-    GET /v2/bot/group/{groupId}/members/ids（room 同理）。
-    失敗（無 token、權限不足、API 錯誤）回 None，呼叫端 fallback
-    已記錄 members。"""
+def _fetch_group_member_ids_with_status(
+        context_key: str) -> tuple[list | None, int]:
+    """同 _fetch_group_member_ids，另回傳 members/ids API 狀態碼
+    （200 成功；403 等為 API 拒絕；0=無 token/例外未取得狀態碼）。"""
     if not CHANNEL_ACCESS_TOKEN or context_key[:1] not in ("C", "R"):
-        return None
+        return None, 0
     kind = "group" if context_key[:1] == "C" else "room"
     base_url = (f"https://api.line.me/v2/bot/{kind}/"
                 f"{quote(context_key, safe='')}/members/ids")
@@ -463,7 +472,7 @@ def _fetch_group_member_ids(context_key: str) -> list | None:
             if resp.status_code != 200:
                 app.logger.warning("取群組成員清單失敗 %s: %s",
                                    resp.status_code, resp.text)
-                return None
+                return None, int(resp.status_code)
             data = resp.json() or {}
             for uid in data.get("memberIds") or []:
                 uid = str(uid)
@@ -475,8 +484,16 @@ def _fetch_group_member_ids(context_key: str) -> list | None:
                 break
     except Exception:
         app.logger.exception("取群組成員清單失敗，fallback 已記錄 members")
-        return None
-    return ids
+        return None, 0
+    return ids, 200
+
+
+def _fetch_group_member_ids(context_key: str) -> list | None:
+    """用 LINE API 取得群組/聊天室成員 userId 清單（分頁 continuation）。
+    GET /v2/bot/group/{groupId}/members/ids（room 同理）。
+    失敗（無 token、權限不足、API 錯誤）回 None，呼叫端 fallback
+    已記錄 members。"""
+    return _fetch_group_member_ids_with_status(context_key)[0]
 
 
 def _sync_group_members(context_key: str, force: bool = False) -> bool:
@@ -491,8 +508,11 @@ def _sync_group_members(context_key: str, force: bool = False) -> bool:
                 state.get("members_synced_at") or 0.0) \
                 < MEMBERS_SYNC_INTERVAL_SECONDS:
             return False
-        ids = _fetch_group_member_ids(context_key)
+        ids, status = _fetch_group_member_ids_with_status(context_key)
+        state["members_ids_status"] = status
         if ids is None:
+            # 記錄狀態碼（如 403）供 /debug 與沉默判斷；已記錄 members 保留
+            _save_state(context_key, state)
             return False
         source_key = "groupId" if context_key[:1] == "C" else "roomId"
         members = state.setdefault("members", {})
@@ -505,30 +525,45 @@ def _sync_group_members(context_key: str, force: bool = False) -> bool:
         return True
 
 
-def _silent_members(context_key: str, now: float | None = None,
-                    window: float = SILENCE_WINDOW_SECONDS) -> list | None:
-    """超過 window 秒沒說話（或從沒說過）的成員 [(userId, name, last_ts)]，
-    沉默最久的排前面。先同步成員清單；拿不到清單且已記錄 members
-    也空時回 None（呼叫端才用 @All）。last_spoke 缺值時用聊天記錄
-    裡同名發言的 ts 補（舊資料相容）。"""
-    now = time.time() if now is None else now
-    _sync_group_members(context_key, force=True)
-    state = _load_state(context_key)
-    members = state.get("members") or {}
-    if not members:
-        return None
-    last_spoke = state.get("last_spoke") or {}
-    history_last_by_name: dict[str, float] = {}
+def _history_speakers(state: dict) -> dict[str, float]:
+    """聊天記錄中出現過的發話者 {名字: 最後發言 ts}（無 ts 記 0）。
+    名字取 history 的 name 欄位，缺值時從 content「名字：文字」前綴補。"""
+    speakers: dict[str, float] = {}
     for m in state.get("history") or []:
         if not isinstance(m, dict) or m.get("role") == "assistant":
             continue
-        name = str(m.get("name") or "")
+        name = str(m.get("name") or "").strip()
+        if not name:
+            match = re.match(r"^([^：:\n]{1,30})[：:]", str(m.get("content") or ""))
+            name = match.group(1).strip() if match else ""
+        if not name or name in ("群友", "對方", BOT_NAME):
+            continue
         try:
             ts = float(m.get("ts") or 0.0)
         except (TypeError, ValueError):
-            continue
-        if name and ts > history_last_by_name.get(name, 0.0):
-            history_last_by_name[name] = ts
+            ts = 0.0
+        if name not in speakers or ts > speakers[name]:
+            speakers[name] = ts
+    return speakers
+
+
+def _silent_members(context_key: str, now: float | None = None,
+                    window: float = SILENCE_WINDOW_SECONDS,
+                    sync: bool = True) -> list | None:
+    """超過 window 秒沒說話（或從沒說過）的成員 [(userId, name, last_ts)]，
+    沉默最久的排前面。先同步成員清單；members/ids 失敗（如 403）時
+    fallback 已知 members，再補聊天記錄出現過但不在 members 的發話者
+    （無 userId，userId 為 ""，點名時只能 @名字 文字、無法真 tag）。
+    拿不到完整清單又找不到任何沉默者時回 None（呼叫端用 @All，
+    不能誤判「大家都有講話」而完全不點名——已知 members 可能只有
+    剛發言的人）。last_spoke 缺值時用聊天記錄同名發言 ts 補。"""
+    now = time.time() if now is None else now
+    if sync:
+        _sync_group_members(context_key, force=True)
+    state = _load_state(context_key)
+    members = state.get("members") or {}
+    last_spoke = state.get("last_spoke") or {}
+    history_last_by_name = _history_speakers(state)
     silent = []
     for uid, name in members.items():
         if not name or name == "群友" or name == BOT_NAME:
@@ -540,8 +575,18 @@ def _silent_members(context_key: str, now: float | None = None,
         last = max(last, history_last_by_name.get(str(name), 0.0))
         if now - last > window:
             silent.append((str(uid), str(name), last))
+    known_names = {str(n) for n in members.values()}
+    for name, last in history_last_by_name.items():
+        if name not in known_names and now - last > window:
+            silent.append(("", name, last))
     silent.sort(key=lambda s: (s[2], s[1]))
-    return silent
+    if silent:
+        return silent
+    # 沒找到沉默者：只有確定拿到完整成員清單（200）才代表大家都有講話；
+    # API 失敗時已知名單不完整，回 None 讓呼叫端 @All 肅清。
+    if int(state.get("members_ids_status") or 0) == 200 and members:
+        return []
+    return None
 
 
 def _rollcall_line(context_key: str, silent="unset") -> str:
@@ -1294,6 +1339,46 @@ def period_summary():
             _save_state(context_key, state)
             result["pushed"] += 1
     return result
+
+
+@app.route("/debug", methods=["GET"])
+def debug_groups():
+    """診斷肅清沒個別 tag：每群實際呼叫一次 members/ids 記錄狀態碼，
+    回傳 members/last_spoke/history 發話者/silent 數量。
+    需 ?token= 與 POKE_TOKEN 相符；不洩漏名字、userId、group id。"""
+    token = request.args.get("token", "")
+    if not POKE_TOKEN or not hmac.compare_digest(token, POKE_TOKEN):
+        abort(403)
+    now = time.time()
+    groups = []
+    with _history_lock:
+        for context_key in _all_context_keys():
+            if context_key[:1] not in ("C", "R"):
+                continue
+            ids, status = _fetch_group_member_ids_with_status(context_key)
+            state = _load_state(context_key)
+            state["members_ids_status"] = status
+            if ids is not None:
+                source_key = "groupId" if context_key[:1] == "C" else "roomId"
+                members = state.setdefault("members", {})
+                for uid in ids:
+                    name = get_display_name(
+                        {source_key: context_key, "userId": uid})
+                    if name and name != "群友" and name != BOT_NAME:
+                        members[str(uid)] = name
+                state["members_synced_at"] = now
+            _save_state(context_key, state)
+            silent = _silent_members(context_key, now=now, sync=False)
+            groups.append({
+                "members": len(state.get("members") or {}),
+                "last_spoke": len(state.get("last_spoke") or {}),
+                "history_speakers": len(_history_speakers(state)),
+                "members_ids_status": status,
+                "members_ids_count": len(ids) if ids is not None else None,
+                "silent": len(silent) if silent is not None else None,
+                "silent_fallback_all": silent is None,
+            })
+    return {"ok": True, "groups": groups}
 
 
 @app.route("/", methods=["GET"])
