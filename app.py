@@ -7,6 +7,8 @@
     AI_API_KEY                 AI 服務的 API 金鑰；未設定時只用規則回覆
     AI_MODEL                   選填，預設 openai: gpt-4o-mini /
                                anthropic: claude-haiku-4-5
+    UPSTASH_REDIS_REST_URL     選填，長期記憶（未設定用記憶體，重啟清空）
+    UPSTASH_REDIS_REST_TOKEN   選填，Upstash Redis REST token
 
 行為:
     - 驗證 X-Line-Signature，驗證失敗回 400。
@@ -21,6 +23,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import threading
 from collections import defaultdict, deque
@@ -41,6 +44,12 @@ _DEFAULT_MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-haiku-4-5"}
 AI_MODEL = os.environ.get("AI_MODEL", "") or _DEFAULT_MODELS.get(AI_PROVIDER, "")
 AI_MAX_TOKENS = 150  # 回覆限 1-3 句，不需要長輸出
 AI_TIMEOUT_SECONDS = 25  # LINE replyToken 約 1 分鐘時效，留緩衝
+
+UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UPSTASH_REDIS_REST_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+UPSTASH_TIMEOUT_SECONDS = 5
+HISTORY_MAX = 20       # DB 每群組/使用者保留最近 20 則
+HISTORY_KEEP_AFTER_SUMMARY = 10
 
 WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
 
@@ -86,21 +95,100 @@ def _load_system_prompt() -> str:
 
 SYSTEM_PROMPT = _load_system_prompt()
 
-# 對話上下文：key 為 groupId / roomId / userId，每個保留最近 10 則（記憶體，重啟清空）
+# 對話上下文：key 為 groupId / roomId / userId。
+# 有 Upstash 時存 Redis（長期記憶：summary + 最近 20 則 history）；
+# 未設定或 DB 失敗時 fallback 記憶體（重啟清空）。
 _history_lock = threading.Lock()
-_histories: dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
+_histories: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_MAX))
+_summaries: dict[str, str] = {}
+
+
+def _upstash_enabled() -> bool:
+    return bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
+
+
+def _redis_command(command: list) -> object:
+    resp = requests.post(
+        UPSTASH_REDIS_REST_URL,
+        headers={
+            "Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}",
+            "Content-Type": "application/json",
+        },
+        json=command,
+        timeout=UPSTASH_TIMEOUT_SECONDS,
+    )
+    resp.raise_for_status()
+    return resp.json().get("result")
+
+
+def _load_memory(context_key: str) -> tuple[str, list[dict]]:
+    """讀 (summary, history)；Upstash 未設定/失敗時用記憶體。"""
+    if _upstash_enabled():
+        try:
+            raw = _redis_command(["GET", f"bot_memory:{context_key}"])
+            if raw:
+                data = json.loads(raw)
+                return data.get("summary") or "", list(data.get("history") or [])
+            return "", []
+        except Exception:
+            app.logger.exception("Upstash 讀記憶失敗，改用記憶體")
+    with _history_lock:
+        return _summaries.get(context_key, ""), list(_histories[context_key])
+
+
+def _save_memory(context_key: str, summary: str, history: list[dict]) -> None:
+    history = history[-HISTORY_MAX:]
+    if _upstash_enabled():
+        try:
+            _redis_command([
+                "SET",
+                f"bot_memory:{context_key}",
+                json.dumps({"summary": summary, "history": history}, ensure_ascii=False),
+            ])
+            return
+        except Exception:
+            app.logger.exception("Upstash 存記憶失敗，改存記憶體")
+    with _history_lock:
+        _summaries[context_key] = summary
+        _histories[context_key] = deque(history, maxlen=HISTORY_MAX)
 
 
 def _get_history(context_key: str) -> list[dict]:
-    with _history_lock:
-        return list(_histories[context_key])
+    return _load_memory(context_key)[1]
+
+
+def _summarize(old_summary: str, history: list[dict]) -> str | None:
+    """用 AI 把舊摘要+對話濃縮成長期記憶；AI 不可用回 None。"""
+    if not AI_API_KEY:
+        return None
+    convo = "\n".join(f"{m['role']}: {m['content']}" for m in history)
+    prompt = (
+        "把以下群組對話濃縮成長期記憶摘要（繁體中文，300字內）："
+        "記住成員名字/綽號/個性/口頭禪、重要事件、約定、喜好。"
+        "只輸出摘要本身。\n\n舊摘要：\n" + (old_summary or "（無）")
+        + "\n\n新對話：\n" + convo
+    )
+    messages = [{"role": "user", "content": prompt}]
+    try:
+        if AI_PROVIDER == "openai":
+            return _call_openai(messages, system="你是記憶摘要助手。", max_tokens=400) or None
+        if AI_PROVIDER == "anthropic":
+            return _call_anthropic(messages, system="你是記憶摘要助手。", max_tokens=400) or None
+    except Exception:
+        app.logger.exception("AI 摘要失敗，保留舊摘要")
+    return None
 
 
 def _append_history(context_key: str, user_text: str, assistant_text: str) -> None:
-    with _history_lock:
-        history = _histories[context_key]
-        history.append({"role": "user", "content": user_text})
-        history.append({"role": "assistant", "content": assistant_text})
+    summary, history = _load_memory(context_key)
+    history.append({"role": "user", "content": user_text})
+    history.append({"role": "assistant", "content": assistant_text})
+    if len(history) >= HISTORY_MAX:
+        new_summary = _summarize(summary, history)
+        if new_summary:
+            summary = new_summary
+            history = history[-HISTORY_KEEP_AFTER_SUMMARY:]
+    _save_memory(context_key, summary, history)
 
 
 def verify_signature(body: bytes, signature: str) -> bool:
@@ -142,7 +230,7 @@ def is_mentioned(message: dict) -> bool:
     return False
 
 
-def _call_openai(messages: list[dict]) -> str:
+def _call_openai(messages: list[dict], system: str = SYSTEM_PROMPT, max_tokens: int = AI_MAX_TOKENS) -> str:
     resp = requests.post(
         "https://api.openai.com/v1/chat/completions",
         headers={
@@ -151,8 +239,8 @@ def _call_openai(messages: list[dict]) -> str:
         },
         json={
             "model": AI_MODEL,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-            "max_tokens": AI_MAX_TOKENS,
+            "messages": [{"role": "system", "content": system}] + messages,
+            "max_tokens": max_tokens,
             "temperature": 0.7,
         },
         timeout=AI_TIMEOUT_SECONDS,
@@ -161,7 +249,7 @@ def _call_openai(messages: list[dict]) -> str:
     return resp.json()["choices"][0]["message"]["content"].strip()
 
 
-def _call_anthropic(messages: list[dict]) -> str:
+def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_tokens: int = AI_MAX_TOKENS) -> str:
     resp = requests.post(
         "https://api.anthropic.com/v1/messages",
         headers={
@@ -171,9 +259,9 @@ def _call_anthropic(messages: list[dict]) -> str:
         },
         json={
             "model": AI_MODEL,
-            "system": SYSTEM_PROMPT,
+            "system": system,
             "messages": messages,
-            "max_tokens": AI_MAX_TOKENS,
+            "max_tokens": max_tokens,
             "temperature": 0.7,
         },
         timeout=AI_TIMEOUT_SECONDS,
@@ -187,7 +275,14 @@ def ai_reply(text: str, context_key: str) -> str | None:
     """呼叫 AI 產生回覆；未設定金鑰、供應商不支援或呼叫失敗時回 None（走規則 fallback）。"""
     if not AI_API_KEY:
         return None
-    messages = _get_history(context_key) + [{"role": "user", "content": text}]
+    summary, history = _load_memory(context_key)
+    messages = []
+    if summary:
+        messages += [
+            {"role": "user", "content": f"[長期記憶摘要，僅供參考]\n{summary}"},
+            {"role": "assistant", "content": "好"},
+        ]
+    messages += history + [{"role": "user", "content": text}]
     try:
         if AI_PROVIDER == "openai":
             reply = _call_openai(messages)
