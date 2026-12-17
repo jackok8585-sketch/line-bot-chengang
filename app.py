@@ -1,4 +1,4 @@
-"""宸綱的發言人 — LINE Messaging API webhook server.
+"""宸綱的發言人 / 聊天的轉型正義 — LINE Messaging API webhook server.
 
 設定（環境變數，不要把密鑰寫進程式碼）:
     LINE_CHANNEL_SECRET        LINE Developers 後台的 Channel secret
@@ -12,11 +12,15 @@
 
 行為:
     - 驗證 X-Line-Signature，驗證失敗回 400。
-    - 群組/聊天室：被 @提及（mention 含本機器人）或訊息含「發言人」或「轉型正義」才回覆。
+    - 群組/聊天室所有文字訊息都默默記錄進長期記憶（含發話者顯示名稱），
+      不回覆、不打擾；被 @提及或訊息含「發言人」/「轉型正義」才回覆，
+      回覆時依完整群組對話 + 長期摘要歸納分析。
+    - 主動插話：群組累計 15 則未插話訊息時，用 push 主動插一句，
+      兩次至少間隔 10 分鐘（節制 LINE 免費 push 額度）。
     - 個人聊天：一律回覆。
     - 回覆優先序：代發言 > 高風險攔截 > 誠實表明身分 > AI 回覆 > 規則 fallback。
-    - AI 的 system prompt 是 style_guide.md 全文；每群組/使用者在記憶體保留
-      最近 10 則對話當上下文（重啟後清空）。
+    - AI 的 system prompt 是 style_guide.md 全文；長期記憶存 Upstash
+      （summary + 最近 60 則 history，滿了自動摘要），未設定時用記憶體。
     - join 事件（被加入群組/聊天室）：發歡迎訊息。
 """
 
@@ -26,7 +30,9 @@ import hmac
 import json
 import os
 import threading
+import time
 from collections import defaultdict, deque
+from urllib.parse import quote
 
 import requests
 from flask import Flask, abort, request
@@ -36,6 +42,7 @@ app = Flask(__name__)
 CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply"
+LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 BOT_NAME = "宸綱的發言人"
 
 AI_PROVIDER = os.environ.get("AI_PROVIDER", "openai").strip().lower()
@@ -48,8 +55,13 @@ AI_TIMEOUT_SECONDS = 25  # LINE replyToken 約 1 分鐘時效，留緩衝
 UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 UPSTASH_REDIS_REST_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 UPSTASH_TIMEOUT_SECONDS = 5
-HISTORY_MAX = 20       # DB 每群組/使用者保留最近 20 則
-HISTORY_KEEP_AFTER_SUMMARY = 10
+HISTORY_MAX = 60       # DB 每群組/使用者保留最近 60 則（全群記錄需要較長）
+HISTORY_KEEP_AFTER_SUMMARY = 30
+
+# 主動插話：累計未插話訊息達門檻才 push，且兩次至少間隔冷卻秒數。
+# LINE 免費方案 push 額度有限（每月約 200 則），門檻+冷卻雙重節制。
+INTERJECT_THRESHOLD = 15
+INTERJECT_COOLDOWN_SECONDS = 10 * 60
 
 WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
 
@@ -75,6 +87,8 @@ NEEDS_REVIEW_REPLY = "這個我先不代他決定，等宸綱本人確認再回�
 HONESTY_KEYWORDS = ("自動回覆", "機器人嗎", "是本人嗎", "本人回的嗎", "ai回的", "AI回的")
 HONESTY_REPLY = "我是代宸綱回覆的助理，不是他本人即時打的\n重要的事他會自己確認"
 
+INTERJECT_FALLBACK = "好 你們聊到這 我只問一句 你真的這麼認為嗎？"
+
 
 def _load_system_prompt() -> str:
     """system prompt = style_guide.md 全文 + 身分與長度補充。"""
@@ -95,12 +109,20 @@ def _load_system_prompt() -> str:
 
 SYSTEM_PROMPT = _load_system_prompt()
 
-# 對話上下文：key 為 groupId / roomId / userId。
-# 有 Upstash 時存 Redis（長期記憶：summary + 最近 20 則 history）；
-# 未設定或 DB 失敗時 fallback 記憶體（重啟清空）。
-_history_lock = threading.Lock()
+# 對話狀態：key 為 groupId / roomId / userId。
+# 有 Upstash 時存 Redis（長期記憶：summary + 最近 60 則 history +
+# 主動插話計數/時間）；未設定或 DB 失敗時 fallback 記憶體（重啟清空）。
+# history 每則格式：{"role": "user"/"assistant", "name": 發話者, "content": 文字}
+# 群友訊息 content 為「名字：文字」，讓 AI 分得清誰說的。
+_history_lock = threading.RLock()
 _histories: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_MAX))
 _summaries: dict[str, str] = {}
+_interject_state: dict[str, dict] = {}  # context_key -> {count, last_at}
+
+# 發話者顯示名稱快取：userId -> (displayName, 過期時間戳)
+_name_cache: dict[str, tuple[str, float]] = {}
+_NAME_CACHE_TTL = 24 * 3600
+_NAME_NEGATIVE_TTL = 10 * 60  # 查失敗先用「群友」，10 分鐘後再試
 
 
 def _upstash_enabled() -> bool:
@@ -121,52 +143,90 @@ def _redis_command(command: list) -> object:
     return resp.json().get("result")
 
 
-def _load_memory(context_key: str) -> tuple[str, list[dict]]:
-    """讀 (summary, history)；Upstash 未設定/失敗時用記憶體。"""
+def _empty_state() -> dict:
+    return {"summary": "", "history": [], "interject_count": 0, "last_interject_at": 0.0}
+
+
+def _load_state(context_key: str) -> dict:
+    """讀完整狀態；Upstash 未設定/失敗時用記憶體。舊格式（無插話欄位）相容。"""
     if _upstash_enabled():
         try:
             raw = _redis_command(["GET", f"bot_memory:{context_key}"])
             if raw:
                 data = json.loads(raw)
-                return data.get("summary") or "", list(data.get("history") or [])
-            return "", []
+                state = _empty_state()
+                state["summary"] = data.get("summary") or ""
+                state["history"] = list(data.get("history") or [])
+                state["interject_count"] = int(data.get("interject_count") or 0)
+                state["last_interject_at"] = float(data.get("last_interject_at") or 0.0)
+                return state
+            return _empty_state()
         except Exception:
             app.logger.exception("Upstash 讀記憶失敗，改用記憶體")
     with _history_lock:
-        return _summaries.get(context_key, ""), list(_histories[context_key])
+        interject = _interject_state.get(context_key) or {}
+        return {
+            "summary": _summaries.get(context_key, ""),
+            "history": list(_histories[context_key]),
+            "interject_count": int(interject.get("count") or 0),
+            "last_interject_at": float(interject.get("last_at") or 0.0),
+        }
 
 
-def _save_memory(context_key: str, summary: str, history: list[dict]) -> None:
-    history = history[-HISTORY_MAX:]
+def _save_state(context_key: str, state: dict) -> None:
+    state["history"] = state["history"][-HISTORY_MAX:]
     if _upstash_enabled():
         try:
             _redis_command([
                 "SET",
                 f"bot_memory:{context_key}",
-                json.dumps({"summary": summary, "history": history}, ensure_ascii=False),
+                json.dumps(state, ensure_ascii=False),
             ])
             return
         except Exception:
             app.logger.exception("Upstash 存記憶失敗，改存記憶體")
     with _history_lock:
-        _summaries[context_key] = summary
-        _histories[context_key] = deque(history, maxlen=HISTORY_MAX)
+        _summaries[context_key] = state["summary"]
+        _histories[context_key] = deque(state["history"], maxlen=HISTORY_MAX)
+        _interject_state[context_key] = {
+            "count": state["interject_count"],
+            "last_at": state["last_interject_at"],
+        }
+
+
+def _load_memory(context_key: str) -> tuple[str, list[dict]]:
+    state = _load_state(context_key)
+    return state["summary"], state["history"]
 
 
 def _get_history(context_key: str) -> list[dict]:
     return _load_memory(context_key)[1]
 
 
+def _transcript(history: list[dict]) -> str:
+    """把 history 轉成逐行對話紀錄，標明每句是誰說的。"""
+    lines = []
+    for m in history:
+        content = m.get("content", "")
+        if m.get("role") == "assistant":
+            lines.append(f"聊天的轉型正義（你）：{content}")
+        elif m.get("name"):
+            # content 已是「名字：文字」
+            lines.append(content)
+        else:
+            lines.append(f"對方：{content}")
+    return "\n".join(lines)
+
+
 def _summarize(old_summary: str, history: list[dict]) -> str | None:
     """用 AI 把舊摘要+對話濃縮成長期記憶；AI 不可用回 None。"""
     if not AI_API_KEY:
         return None
-    convo = "\n".join(f"{m['role']}: {m['content']}" for m in history)
     prompt = (
         "把以下群組對話濃縮成長期記憶摘要（繁體中文，300字內）："
         "記住成員名字/綽號/個性/口頭禪、重要事件、約定、喜好。"
         "只輸出摘要本身。\n\n舊摘要：\n" + (old_summary or "（無）")
-        + "\n\n新對話：\n" + convo
+        + "\n\n新對話：\n" + _transcript(history)
     )
     messages = [{"role": "user", "content": prompt}]
     try:
@@ -179,16 +239,86 @@ def _summarize(old_summary: str, history: list[dict]) -> str | None:
     return None
 
 
+def _maybe_summarize(state: dict) -> None:
+    """history 滿了就摘要濃縮；摘要失敗就截斷，避免每則訊息重試燒額度。"""
+    if len(state["history"]) < HISTORY_MAX:
+        return
+    new_summary = _summarize(state["summary"], state["history"])
+    if new_summary:
+        state["summary"] = new_summary
+    state["history"] = state["history"][-HISTORY_KEEP_AFTER_SUMMARY:]
+
+
+def _record_message(context_key: str, speaker: str, text: str,
+                    count_interject: bool = False) -> dict:
+    """默默記錄一則群友/對方訊息（不回覆）。回傳更新後狀態。"""
+    with _history_lock:
+        state = _load_state(context_key)
+        content = f"{speaker}：{text}" if speaker else text
+        state["history"].append({"role": "user", "name": speaker, "content": content})
+        if count_interject:
+            state["interject_count"] += 1
+        _maybe_summarize(state)
+        _save_state(context_key, state)
+        return state
+
+
+def _append_assistant(context_key: str, text: str,
+                      reset_interject: bool = False,
+                      mark_interject: bool = False) -> None:
+    """記錄機器人自己說的話；reset_interject 歸零計數，mark_interject 記插話時間。"""
+    with _history_lock:
+        state = _load_state(context_key)
+        state["history"].append(
+            {"role": "assistant", "name": "聊天的轉型正義", "content": text})
+        if reset_interject:
+            state["interject_count"] = 0
+        if mark_interject:
+            state["last_interject_at"] = time.time()
+        _maybe_summarize(state)
+        _save_state(context_key, state)
+
+
 def _append_history(context_key: str, user_text: str, assistant_text: str) -> None:
-    summary, history = _load_memory(context_key)
-    history.append({"role": "user", "content": user_text})
-    history.append({"role": "assistant", "content": assistant_text})
-    if len(history) >= HISTORY_MAX:
-        new_summary = _summarize(summary, history)
-        if new_summary:
-            summary = new_summary
-            history = history[-HISTORY_KEEP_AFTER_SUMMARY:]
-    _save_memory(context_key, summary, history)
+    """舊介面相容：一次記錄一問一答。"""
+    _record_message(context_key, "", user_text)
+    _append_assistant(context_key, assistant_text)
+
+
+def get_display_name(source: dict) -> str:
+    """查發話者顯示名稱（群組/聊天室 member profile），快取；失敗用「群友」。"""
+    user_id = source.get("userId") or ""
+    if not user_id or not CHANNEL_ACCESS_TOKEN:
+        return "群友"
+    now = time.time()
+    with _history_lock:
+        cached = _name_cache.get(user_id)
+        if cached and cached[1] > now:
+            return cached[0]
+    if source.get("groupId"):
+        url = (f"https://api.line.me/v2/bot/group/{quote(source['groupId'], safe='')}"
+               f"/member/{quote(user_id, safe='')}")
+    elif source.get("roomId"):
+        url = (f"https://api.line.me/v2/bot/room/{quote(source['roomId'], safe='')}"
+               f"/member/{quote(user_id, safe='')}")
+    else:
+        url = f"https://api.line.me/v2/bot/profile/{quote(user_id, safe='')}"
+    name, ttl = "群友", _NAME_NEGATIVE_TTL
+    try:
+        resp = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}"},
+            timeout=5,
+        )
+        if resp.status_code == 200:
+            display = (resp.json() or {}).get("displayName", "").strip()
+            if display:
+                name, ttl = display, _NAME_CACHE_TTL
+    except Exception:
+        app.logger.exception("查 LINE displayName 失敗，用「群友」")
+    with _history_lock:
+        _name_cache[user_id] = (name, now + ttl)
+    return name
 
 
 def verify_signature(body: bytes, signature: str) -> bool:
@@ -219,6 +349,30 @@ def reply_text(reply_token: str, text: str) -> None:
     )
     if resp.status_code != 200:
         app.logger.warning("LINE reply API 回應 %s: %s", resp.status_code, resp.text)
+
+
+def push_text(to: str, text: str) -> bool:
+    """用 push message 主動發一則文字（計入 LINE push 額度）。成功回 True。"""
+    if not CHANNEL_ACCESS_TOKEN or not to:
+        app.logger.warning("缺少 access token 或 push 目標，略過插話")
+        return False
+    try:
+        resp = requests.post(
+            LINE_PUSH_URL,
+            headers={
+                "Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json={"to": to, "messages": [{"type": "text", "text": text[:5000]}]},
+            timeout=10,
+        )
+    except Exception:
+        app.logger.exception("LINE push API 失敗")
+        return False
+    if resp.status_code != 200:
+        app.logger.warning("LINE push API 回應 %s: %s", resp.status_code, resp.text)
+        return False
+    return True
 
 
 def is_mentioned(message: dict) -> bool:
@@ -271,30 +425,76 @@ def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_token
     return "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
 
 
-def ai_reply(text: str, context_key: str) -> str | None:
-    """呼叫 AI 產生回覆；未設定金鑰、供應商不支援或呼叫失敗時回 None（走規則 fallback）。"""
+def _call_ai(messages: list[dict]) -> str | None:
     if not AI_API_KEY:
         return None
-    summary, history = _load_memory(context_key)
-    messages = []
-    if summary:
-        messages += [
-            {"role": "user", "content": f"[長期記憶摘要，僅供參考]\n{summary}"},
-            {"role": "assistant", "content": "好"},
-        ]
-    messages += history + [{"role": "user", "content": text}]
     try:
         if AI_PROVIDER == "openai":
-            reply = _call_openai(messages)
-        elif AI_PROVIDER == "anthropic":
-            reply = _call_anthropic(messages)
-        else:
-            app.logger.warning("不支援的 AI_PROVIDER: %s", AI_PROVIDER)
-            return None
+            return _call_openai(messages) or None
+        if AI_PROVIDER == "anthropic":
+            return _call_anthropic(messages) or None
+        app.logger.warning("不支援的 AI_PROVIDER: %s", AI_PROVIDER)
     except Exception:
-        app.logger.exception("AI 呼叫失敗（provider=%s），改用規則 fallback", AI_PROVIDER)
-        return None
-    return reply or None
+        app.logger.exception("AI 呼叫失敗（provider=%s）", AI_PROVIDER)
+    return None
+
+
+def _context_block(context_key: str) -> str:
+    """長期摘要 + 最近完整對話紀錄，給 AI 歸納分析用。"""
+    summary, history = _load_memory(context_key)
+    parts = []
+    if summary:
+        parts.append(f"[長期記憶摘要]\n{summary}")
+    if history:
+        parts.append(f"[最近對話紀錄，每行開頭是發話者]\n{_transcript(history)}")
+    return "\n\n".join(parts)
+
+
+def ai_reply(text: str, context_key: str) -> str | None:
+    """依完整群組對話+摘要產生回覆；AI 不可用回 None（走規則 fallback）。"""
+    context = _context_block(context_key)
+    prompt = (
+        (context + "\n\n" if context else "")
+        + f"[最新訊息]\n{text}\n\n"
+        + "依上面的對話紀錄與長期記憶回應最新訊息：可以歸納大家剛聊了什麼、"
+          "點名誰的狀態給小名稱、吐槽或拋哲學問題。只輸出要傳送的訊息，1-3 句。"
+    )
+    return _call_ai([{"role": "user", "content": prompt}])
+
+
+def ai_interject(context_key: str) -> str:
+    """主動插話內容：依最近對話歸納/吐槽/哲學問題/小名稱，AI 失敗用固定句。"""
+    context = _context_block(context_key)
+    prompt = (
+        (context + "\n\n" if context else "")
+        + "群組聊得很熱鬧，你現在主動跳出來插一句話（沒人 tag 你）。"
+          "依最近對話選一種：歸納總結大家目前狀態、幽默吐槽、拋一個哲學問題、"
+          "或依某人當下狀態給他小名稱（狀態+名字）。強勢直接但不辱罵，"
+          "口頭禪適時穿插不要硬塞。只輸出要傳送的訊息，1-2 句。"
+    )
+    return _call_ai([{"role": "user", "content": prompt}]) or INTERJECT_FALLBACK
+
+
+def maybe_interject(source: dict, context_key: str) -> bool:
+    """達門檻且過冷卻才 push 插話。回傳是否已插話。push 失敗不影響記錄，
+    但一樣歸零計數+記時間，避免每則訊息重試燒 push 額度。"""
+    state = _load_state(context_key)
+    if state["interject_count"] < INTERJECT_THRESHOLD:
+        return False
+    if time.time() - state["last_interject_at"] < INTERJECT_COOLDOWN_SECONDS:
+        return False  # 冷卻中：計數保留，冷卻過後下一則訊息就插
+    target = source.get("groupId") or source.get("roomId") or ""
+    text = ai_interject(context_key)
+    sent = push_text(target, text)
+    if sent:
+        _append_assistant(context_key, text, reset_interject=True, mark_interject=True)
+    else:
+        with _history_lock:
+            state = _load_state(context_key)
+            state["interject_count"] = 0
+            state["last_interject_at"] = time.time()
+            _save_state(context_key, state)
+    return sent
 
 
 def rule_fallback(text: str) -> str:
@@ -310,35 +510,46 @@ def rule_fallback(text: str) -> str:
     return "我意思是 你想問的是哪個部分"
 
 
-def generate_reply(text: str, context_key: str = "default") -> str:
-    """依優先序產生回覆：代發言 > 高風險攔截 > 誠實表明 > AI > 規則 fallback。"""
+def generate_reply(text: str, context_key: str = "default",
+                   already_recorded: bool = False) -> str:
+    """依優先序產生回覆：代發言 > 高風險攔截 > 誠實表明 > AI > 規則 fallback。
+    already_recorded=True 表示最新訊息已先記錄進歷史（群組全記錄流程），
+    這裡只補記機器人的回覆，不重複記使用者訊息。"""
     cleaned = text.strip()
+    reply = None
 
     # 1. 代發言模式：「發言人 幫我說 <內容>」→ 以發言人身分複述（宸綱本人指令，優先）
     for prefix in ("發言人 幫我說", "發言人幫我說", "@宸綱的發言人 幫我說"):
         if cleaned.startswith(prefix):
             content = cleaned[len(prefix):].strip(" ：:")
-            if content:
-                return f"宸綱表示：{content}"
-            return "要幫你說什麼 格式是 發言人 幫我說 <內容>"
+            reply = f"宸綱表示：{content}" if content else \
+                "要幫你說什麼 格式是 發言人 幫我說 <內容>"
+            break
 
     # 2. 高風險訊息：不自行決定，請宸綱本人確認（指南第 7 節，優先於 AI）
-    if any(k in cleaned for k in HIGH_RISK_KEYWORDS):
-        return NEEDS_REVIEW_REPLY
+    if reply is None and any(k in cleaned for k in HIGH_RISK_KEYWORDS):
+        reply = NEEDS_REVIEW_REPLY
 
     # 3. 被問是否自動回覆：誠實表明是代回助理，不謊稱本人即時打字（指南第 6 節）
-    if any(k in cleaned for k in HONESTY_KEYWORDS):
-        return HONESTY_REPLY
+    if reply is None and any(k in cleaned for k in HONESTY_KEYWORDS):
+        reply = HONESTY_REPLY
 
     # 4. AI 回覆（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
-    ai_text = cleaned.replace("@宸綱的發言人", "").replace("@聊天的轉型正義", "").strip() or cleaned
-    reply = ai_reply(ai_text, context_key)
-    if reply:
-        _append_history(context_key, ai_text, reply)
-        return reply
+    if reply is None:
+        ai_text = cleaned.replace("@宸綱的發言人", "").replace("@聊天的轉型正義", "").strip() or cleaned
+        reply = ai_reply(ai_text, context_key)
+        if reply and not already_recorded:
+            _append_history(context_key, ai_text, reply)
+            return reply
 
     # 5. AI 失敗或未設定：規則 fallback
-    return rule_fallback(cleaned)
+    if reply is None:
+        reply = rule_fallback(cleaned)
+
+    if already_recorded:
+        # 機器人已開口，歸零主動插話計數（節制 push）
+        _append_assistant(context_key, reply, reset_interject=True)
+    return reply
 
 
 def handle_event(event: dict) -> None:
@@ -367,10 +578,29 @@ def handle_event(event: dict) -> None:
     context_key = (
         source.get("groupId") or source.get("roomId") or source.get("userId") or "default"
     )
+    is_group = source_type in ("group", "room")
+    triggered = (
+        source_type == "user"
+        or is_mentioned(message)
+        or "發言人" in text
+        or "轉型正義" in text
+    )
 
-    # 個人聊天：一律回覆。群組/聊天室：被 @ 或提到「發言人」/「轉型正義」才回覆，避免吵群組。
-    if source_type == "user" or is_mentioned(message) or "發言人" in text or "轉型正義" in text:
-        reply_text(reply_token, generate_reply(text, context_key))
+    # 序列化處理，避免同時多則訊息讀寫記憶互相覆蓋
+    with _history_lock:
+        # 所有訊息先默默記錄（含發話者名字）；未被叫到的群組訊息累計插話計數
+        speaker = get_display_name(source) if is_group else ""
+        _record_message(context_key, speaker, text,
+                        count_interject=is_group and not triggered)
+
+        if triggered:
+            # 個人聊天一律回；群組被 @ 或提到「發言人」/「轉型正義」才回，
+            # 回覆依完整群組對話+摘要歸納分析
+            reply_text(reply_token,
+                       generate_reply(text, context_key, already_recorded=True))
+        elif is_group:
+            # 沒被叫到：只記錄，聊太熱鬧（達門檻+過冷卻）才主動插一句
+            maybe_interject(source, context_key)
 
 
 @app.route("/callback", methods=["POST"])
