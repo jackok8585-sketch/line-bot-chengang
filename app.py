@@ -65,7 +65,7 @@ AI_PROVIDER = os.environ.get("AI_PROVIDER", "openai").strip().lower()
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
 _DEFAULT_MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-haiku-4-5"}
 AI_MODEL = os.environ.get("AI_MODEL", "") or _DEFAULT_MODELS.get(AI_PROVIDER, "")
-AI_MAX_TOKENS = 150  # 回覆限 1-3 句，不需要長輸出
+AI_MAX_TOKENS = 100  # 回覆限 1-2 句，短才不制式
 AI_TIMEOUT_SECONDS = 25  # LINE replyToken 約 1 分鐘時效，留緩衝
 
 UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
@@ -138,7 +138,7 @@ def _load_system_prompt() -> str:
         guide
         + "\n\n---\n"
         + "以上是你的完整人格指南，照指南回覆。"
-          "只輸出要傳送的訊息本身，1-3 句，不要加引號或說明。"
+          "只輸出要傳送的訊息本身，1-2 句，不要加引號或說明。"
     )
 
 
@@ -859,9 +859,25 @@ def _call_ai(messages: list[dict]) -> str | None:
     return None
 
 
+def _recent_history_for_ai(history: list[dict], limit: int = 20,
+                           assistant_limit: int = 2) -> list[dict]:
+    """餵 AI 的記錄只給最近 20 則，其中機器人自己的訊息只留最近 2 則，
+    避免它看著自己舊回覆學重複、越回越制式。儲存的完整記錄不動。"""
+    picked, assistant_seen = [], 0
+    for m in reversed(history or []):
+        if len(picked) >= limit:
+            break
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            assistant_seen += 1
+            if assistant_seen > assistant_limit:
+                continue
+        picked.append(m)
+    return list(reversed(picked))
+
+
 def _context_block(context_key: str) -> str:
     """餵給 Claude 的全部事實：現在時間、群組名單、可真 tag 名單、
-    記錄起訖、長期摘要、帶時間與發話者的完整最近記錄。判斷與說法
+    記錄起訖、長期摘要、帶時間與發話者的最近記錄（20 則、自己只留 2 則）。判斷與說法
     全交 Claude 依人格指南融會貫通，程式不下任何判斷。"""
     state = _load_state(context_key)
     summary, history = state.get("summary") or "", state.get("history") or []
@@ -905,11 +921,12 @@ def _context_block(context_key: str) -> str:
     parts = ["【事實】\n" + "\n".join(facts)]
     if summary:
         parts.append(f"【長期記憶摘要】\n{summary}")
-    if history:
+    recent = _recent_history_for_ai(history)
+    if recent:
         parts.append(
             "【最近群組聊天記錄——回覆前必須先逐行讀完，每行開頭是時間與發話者，"
             "最後一行就是最新訊息】\n"
-            + _transcript(history)
+            + _transcript(recent)
             + "\n【聊天記錄結束】"
         )
     return "\n\n".join(parts)
@@ -923,7 +940,7 @@ def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
     prompt = (
         (context + "\n\n" if context else "")
         + f"【最新訊息（發話者：{speaker or '對方'}）】\n{latest}\n\n"
-        + "照人格指南，先讀完上面的聊天記錄再回應最新訊息，1-3 句。"
+        + "照人格指南，先讀完上面的聊天記錄再回應最新訊息，1-2 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}])
 
@@ -1284,12 +1301,12 @@ def poke_vincent():
 
 
 def ai_period_summary(context_key: str) -> str:
-    """定時器敲門：把事實+完整記錄餵 Claude，照人格指南自己決定
+    """定時器敲門：把事實+最近記錄餵 Claude，照人格指南自己決定
     說什麼、總結什麼、點誰。程式不判斷沉默、不檢查句型。"""
     prompt = (
         _context_block(context_key)
         + "\n\n【情境】定時器敲你了，六小時到，你自主跳出來說話。"
-          "照人格指南，先讀完記錄，自己決定回什麼、點誰。"
+          "照人格指南，先讀完記錄，自己決定回什麼、點誰，1-2 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) \
         or SUMMARY_FALLBACK
@@ -1297,7 +1314,7 @@ def ai_period_summary(context_key: str) -> str:
 @app.route("/summary", methods=["GET"])
 def period_summary():
     """定時器每 6 小時敲一次（force=1 立即敲）：掃群組記憶，
-    把事實+完整記錄餵 Claude 自主說話並 push。程式只做傳輸，
+    把事實+最近記錄餵 Claude 自主說話並 push。程式只做傳輸，
     不判斷沉默、不檢查句型；@名字 轉真 tag 在 push 時處理。
     6 小時內已敲過跳過。需 ?token= 與 POKE_TOKEN 相符。
     回傳只含計數，不洩漏內容與 group id。"""
