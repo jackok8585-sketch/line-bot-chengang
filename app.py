@@ -10,7 +10,7 @@
 
 行為:
     - 驗證 X-Line-Signature，驗證失敗回 400。
-    - 群組/聊天室：被 @提及（mention 含本機器人）或訊息含「發言人」才回覆。
+    - 群組/聊天室：被 @提及（mention 含本機器人）或訊息含「發言人」或「轉型正義」才回覆。
     - 個人聊天：一律回覆。
     - 回覆優先序：代發言 > 高風險攔截 > 誠實表明身分 > AI 回覆 > 規則 fallback。
     - AI 的 system prompt 是 style_guide.md 全文；每群組/使用者在記憶體保留
@@ -42,11 +42,7 @@ AI_MODEL = os.environ.get("AI_MODEL", "") or _DEFAULT_MODELS.get(AI_PROVIDER, ""
 AI_MAX_TOKENS = 150  # 回覆限 1-3 句，不需要長輸出
 AI_TIMEOUT_SECONDS = 25  # LINE replyToken 約 1 分鐘時效，留緩衝
 
-WELCOME_MESSAGE = (
-    "我是宸綱的發言人，代他回覆的助理\n"
-    "群組裡 @我 或提到「發言人」我就會回\n"
-    "要我代發言就說：發言人 幫我說 <內容>"
-)
+WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
 
 # 高風險關鍵字（依 style_guide.md 第 6、7 節）：承諾、付款、私人資料、
 # 邀約答應、感情/道歉、醫療法律、帳號安全等，不自行決定，請宸綱本人確認。
@@ -240,7 +236,7 @@ def generate_reply(text: str, context_key: str = "default") -> str:
         return HONESTY_REPLY
 
     # 4. AI 回覆（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
-    ai_text = cleaned.replace("@宸綱的發言人", "").strip() or cleaned
+    ai_text = cleaned.replace("@宸綱的發言人", "").replace("@聊天的轉型正義", "").strip() or cleaned
     reply = ai_reply(ai_text, context_key)
     if reply:
         _append_history(context_key, ai_text, reply)
@@ -277,8 +273,8 @@ def handle_event(event: dict) -> None:
         source.get("groupId") or source.get("roomId") or source.get("userId") or "default"
     )
 
-    # 個人聊天：一律回覆。群組/聊天室：被 @ 或提到「發言人」才回覆，避免吵群組。
-    if source_type == "user" or is_mentioned(message) or "發言人" in text:
+    # 個人聊天：一律回覆。群組/聊天室：被 @ 或提到「發言人」/「轉型正義」才回覆，避免吵群組。
+    if source_type == "user" or is_mentioned(message) or "發言人" in text or "轉型正義" in text:
         reply_text(reply_token, generate_reply(text, context_key))
 
 
