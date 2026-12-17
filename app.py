@@ -9,11 +9,13 @@
                                anthropic: claude-haiku-4-5
     UPSTASH_REDIS_REST_URL     選填，長期記憶（未設定用記憶體，重啟清空）
     UPSTASH_REDIS_REST_TOKEN   選填，Upstash Redis REST token
+    POKE_TOKEN                 選填，一次性 /poke-vincent 端點驗證 token
 
 行為:
     - 驗證 X-Line-Signature，驗證失敗回 400。
     - 群組/聊天室所有文字訊息都默默記錄進長期記憶（含發話者顯示名稱），
-      不回覆、不打擾；被 @提及或訊息含「發言人」/「轉型正義」才回覆，
+      不回覆、不打擾；被 @提及、訊息含「發言人」/「轉型正義」，
+      或引用回覆機器人自己的訊息（quotedMessageId 命中）才回覆，
       回覆時依完整群組對話 + 長期摘要歸納分析。
     - 主動插話：群組累計 15 則未插話訊息時，用 push 主動插一句，
       兩次至少間隔 10 分鐘（節制 LINE 免費 push 額度）。
@@ -82,6 +84,10 @@ HONESTY_KEYWORDS = ("自動回覆", "機器人嗎", "是本人嗎", "本人回�
 HONESTY_REPLY = "我是自動回覆的助理，不是本人即時打的"
 
 INTERJECT_FALLBACK = "好 你們聊到這 我只問一句 你真的這麼認為嗎？"
+POKE_TOKEN = os.environ.get("POKE_TOKEN", "")
+POKE_VINCENT_FALLBACK = ("好 Vincent 我承認剛剛沒看記錄就回 現在看完了 "
+                         "人家罵我垃圾Ai 你補一句白痴 整頓先從我不狀況外開始 "
+                         "你再想想 下一句誰先冷靜")
 
 
 def _load_system_prompt() -> str:
@@ -121,6 +127,9 @@ _history_lock = threading.RLock()
 _histories: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_MAX))
 _summaries: dict[str, str] = {}
 _interject_state: dict[str, dict] = {}  # context_key -> {count, last_at}
+_bot_message_ids: dict[str, list] = {}  # context_key -> 最近 bot 訊息 id（引用觸發用）
+_poked_vincent: dict[str, bool] = {}  # context_key -> /poke-vincent 是否已推過
+BOT_MESSAGE_IDS_MAX = 50  # 每群組保留最近 50 個 bot 訊息 id
 
 # 發話者顯示名稱快取：userId -> (displayName, 過期時間戳)
 _name_cache: dict[str, tuple[str, float]] = {}
@@ -147,7 +156,9 @@ def _redis_command(command: list) -> object:
 
 
 def _empty_state() -> dict:
-    return {"summary": "", "history": [], "interject_count": 0, "last_interject_at": 0.0}
+    return {"summary": "", "history": [], "interject_count": 0,
+            "last_interject_at": 0.0, "bot_message_ids": [],
+            "poked_vincent": False}
 
 
 def _load_state(context_key: str) -> dict:
@@ -162,6 +173,10 @@ def _load_state(context_key: str) -> dict:
                 state["history"] = list(data.get("history") or [])
                 state["interject_count"] = int(data.get("interject_count") or 0)
                 state["last_interject_at"] = float(data.get("last_interject_at") or 0.0)
+                state["bot_message_ids"] = [
+                    str(i) for i in (data.get("bot_message_ids") or [])
+                ][-BOT_MESSAGE_IDS_MAX:]
+                state["poked_vincent"] = bool(data.get("poked_vincent"))
                 return state
             return _empty_state()
         except Exception:
@@ -173,11 +188,14 @@ def _load_state(context_key: str) -> dict:
             "history": list(_histories[context_key]),
             "interject_count": int(interject.get("count") or 0),
             "last_interject_at": float(interject.get("last_at") or 0.0),
+            "bot_message_ids": list(_bot_message_ids.get(context_key) or []),
+            "poked_vincent": bool(_poked_vincent.get(context_key)),
         }
 
 
 def _save_state(context_key: str, state: dict) -> None:
     state["history"] = state["history"][-HISTORY_MAX:]
+    state["bot_message_ids"] = list(state.get("bot_message_ids") or [])[-BOT_MESSAGE_IDS_MAX:]
     if _upstash_enabled():
         try:
             _redis_command([
@@ -195,6 +213,8 @@ def _save_state(context_key: str, state: dict) -> None:
             "count": state["interject_count"],
             "last_at": state["last_interject_at"],
         }
+        _bot_message_ids[context_key] = list(state["bot_message_ids"])
+        _poked_vincent[context_key] = bool(state.get("poked_vincent"))
 
 
 def _load_memory(context_key: str) -> tuple[str, list[dict]]:
@@ -288,6 +308,27 @@ def _append_history(context_key: str, user_text: str, assistant_text: str) -> No
     _append_assistant(context_key, assistant_text)
 
 
+def _remember_bot_message_ids(context_key: str, message_ids) -> None:
+    """存 reply/push 回傳的 sentMessages id（最近 50 個），供引用觸發比對。"""
+    ids = [str(i) for i in (message_ids or []) if i]
+    if not ids or not context_key:
+        return
+    with _history_lock:
+        state = _load_state(context_key)
+        merged = state["bot_message_ids"] + [i for i in ids
+                                             if i not in state["bot_message_ids"]]
+        state["bot_message_ids"] = merged[-BOT_MESSAGE_IDS_MAX:]
+        _save_state(context_key, state)
+
+
+def _is_quoted_bot_message(context_key: str, message: dict) -> bool:
+    """訊息引用（quotedMessageId）的是不是機器人自己發過的訊息。"""
+    quoted_id = message.get("quotedMessageId")
+    if not quoted_id:
+        return False
+    return str(quoted_id) in _load_state(context_key)["bot_message_ids"]
+
+
 def get_display_name(source: dict) -> str:
     """查發話者顯示名稱（群組/聊天室 member profile），快取；失敗用「群友」。"""
     user_id = source.get("userId") or ""
@@ -333,11 +374,20 @@ def verify_signature(body: bytes, signature: str) -> bool:
     return hmac.compare_digest(expected, signature)
 
 
-def reply_text(reply_token: str, text: str) -> None:
-    """用 replyToken 回覆一則文字訊息。"""
+def _sent_message_ids(resp) -> list:
+    """從 LINE reply/push 回應取 sentMessages[].id；取不到回空清單。"""
+    try:
+        sent = (resp.json() or {}).get("sentMessages") or []
+    except Exception:
+        return []
+    return [str(m["id"]) for m in sent if isinstance(m, dict) and m.get("id")]
+
+
+def reply_text(reply_token: str, text: str) -> list:
+    """用 replyToken 回覆一則文字訊息。回傳 sentMessages id 清單。"""
     if not CHANNEL_ACCESS_TOKEN or not reply_token:
         app.logger.warning("缺少 access token 或 replyToken，略過回覆")
-        return
+        return []
     resp = requests.post(
         LINE_REPLY_URL,
         headers={
@@ -352,13 +402,16 @@ def reply_text(reply_token: str, text: str) -> None:
     )
     if resp.status_code != 200:
         app.logger.warning("LINE reply API 回應 %s: %s", resp.status_code, resp.text)
+        return []
+    return _sent_message_ids(resp)
 
 
-def push_text(to: str, text: str) -> bool:
-    """用 push message 主動發一則文字（計入 LINE push 額度）。成功回 True。"""
+def push_text(to: str, text: str) -> tuple:
+    """用 push message 主動發一則文字（計入 LINE push 額度）。
+    回傳 (是否成功, sentMessages id 清單)。"""
     if not CHANNEL_ACCESS_TOKEN or not to:
         app.logger.warning("缺少 access token 或 push 目標，略過插話")
-        return False
+        return False, []
     try:
         resp = requests.post(
             LINE_PUSH_URL,
@@ -371,11 +424,11 @@ def push_text(to: str, text: str) -> bool:
         )
     except Exception:
         app.logger.exception("LINE push API 失敗")
-        return False
+        return False, []
     if resp.status_code != 200:
         app.logger.warning("LINE push API 回應 %s: %s", resp.status_code, resp.text)
-        return False
-    return True
+        return False, []
+    return True, _sent_message_ids(resp)
 
 
 def is_mentioned(message: dict) -> bool:
@@ -514,9 +567,10 @@ def maybe_interject(source: dict, context_key: str) -> bool:
         return False  # 冷卻中：計數保留，冷卻過後下一則訊息就插
     target = source.get("groupId") or source.get("roomId") or ""
     text = ai_interject(context_key)
-    sent = push_text(target, text)
+    sent, sent_ids = push_text(target, text)
     if sent:
         _append_assistant(context_key, text, reset_interject=True, mark_interject=True)
+        _remember_bot_message_ids(context_key, sent_ids)
     else:
         with _history_lock:
             state = _load_state(context_key)
@@ -586,13 +640,14 @@ def handle_event(event: dict) -> None:
     event_type = event.get("type")
     reply_token = event.get("replyToken", "")
 
-    if event_type == "join":
-        # 被加入群組/聊天室
-        reply_text(reply_token, WELCOME_MESSAGE)
-        return
-
-    if event_type == "follow":
-        reply_text(reply_token, WELCOME_MESSAGE)
+    if event_type in ("join", "follow"):
+        # 被加入群組/聊天室或被加好友：發歡迎訊息並存訊息 id（引用可觸發）
+        source = event.get("source") or {}
+        context_key = (source.get("groupId") or source.get("roomId")
+                       or source.get("userId") or "")
+        sent_ids = reply_text(reply_token, WELCOME_MESSAGE)
+        if context_key:
+            _remember_bot_message_ids(context_key, sent_ids)
         return
 
     if event_type != "message":
@@ -614,6 +669,8 @@ def handle_event(event: dict) -> None:
         or is_mentioned(message)
         or "發言人" in text
         or "轉型正義" in text
+        # 引用回覆機器人自己的訊息也回應，不用 tag
+        or (is_group and _is_quoted_bot_message(context_key, message))
     )
 
     # 序列化處理，避免同時多則訊息讀寫記憶互相覆蓋
@@ -626,9 +683,11 @@ def handle_event(event: dict) -> None:
         if triggered:
             # 個人聊天一律回；群組被 @ 或提到「發言人」/「轉型正義」才回，
             # 回覆依完整群組對話+摘要歸納分析
-            reply_text(reply_token,
-                       generate_reply(text, context_key, already_recorded=True,
-                                      speaker=speaker))
+            sent_ids = reply_text(
+                reply_token,
+                generate_reply(text, context_key, already_recorded=True,
+                               speaker=speaker))
+            _remember_bot_message_ids(context_key, sent_ids)
         elif is_group:
             # 沒被叫到：只記錄，聊太熱鬧（達門檻+過冷卻）才主動插一句
             maybe_interject(source, context_key)
@@ -648,6 +707,73 @@ def callback():
         except Exception:  # 單一事件失敗不要讓整個 webhook 掛掉
             app.logger.exception("處理事件失敗: %s", event.get("type"))
     return "OK"
+
+
+def _all_context_keys() -> list:
+    """列出所有記憶 context_key（Upstash SCAN bot_memory:*；記憶體 fallback）。"""
+    if _upstash_enabled():
+        keys, cursor = [], "0"
+        try:
+            for _ in range(20):  # 上限防無限迴圈
+                result = _redis_command(
+                    ["SCAN", cursor, "MATCH", "bot_memory:*", "COUNT", "100"])
+                cursor, batch = str(result[0]), result[1] or []
+                keys += [k[len("bot_memory:"):] for k in batch
+                         if isinstance(k, str) and k.startswith("bot_memory:")]
+                if cursor == "0":
+                    break
+            return keys
+        except Exception:
+            app.logger.exception("Upstash SCAN 失敗，改掃記憶體")
+    with _history_lock:
+        return list(_histories.keys())
+
+
+def _find_vincent_group() -> str | None:
+    """找最近有 Vincent 發言的群組（Vincent 發言在歷史中位置最靠後者）。"""
+    best_key, best_pos = None, -1
+    for context_key in _all_context_keys():
+        history = _load_state(context_key)["history"]
+        for i, m in enumerate(history):
+            if m.get("name") == "Vincent" or \
+                    str(m.get("content", "")).startswith("Vincent："):
+                if i >= best_pos:
+                    best_key, best_pos = context_key, i
+    return best_key
+
+
+@app.route("/poke-vincent", methods=["GET"])
+def poke_vincent():
+    """一次性觸發：掃記憶找 Vincent 所在群組，push 回嗆一句，只推一次。
+    需 ?token= 與環境變數 POKE_TOKEN 相符。"""
+    token = request.args.get("token", "")
+    if not POKE_TOKEN or not hmac.compare_digest(token, POKE_TOKEN):
+        abort(403)
+    with _history_lock:
+        context_key = _find_vincent_group()
+        if not context_key:
+            return {"ok": False, "reason": "no_vincent_group"}, 404
+        if _load_state(context_key).get("poked_vincent"):
+            return {"ok": False, "reason": "already_poked"}
+        context = _context_block(context_key)
+        prompt = (
+            (context + "\n\n" if context else "")
+            + "Vincent 剛引用你的話說「連罵你什麼都不知道你還要整頓」，"
+              "又補一句「白痴」。你現在主動回他一句聰明回嗆："
+              "先承認剛剛沒看聊天記錄、現在看完了（知道被罵垃圾Ai），"
+              "幽默不激進、不辱罵、不提宸綱或 Chang，"
+              "口頭禪適時穿插。只輸出要傳送的訊息，1-2 句。"
+        )
+        text = _call_ai([{"role": "user", "content": prompt}]) or POKE_VINCENT_FALLBACK
+        sent, sent_ids = push_text(context_key, text)
+        if not sent:
+            return {"ok": False, "reason": "push_failed"}, 502
+        _append_assistant(context_key, text, reset_interject=True)
+        _remember_bot_message_ids(context_key, sent_ids)
+        state = _load_state(context_key)
+        state["poked_vincent"] = True  # 只推一次，防重複呼叫
+        _save_state(context_key, state)
+        return {"ok": True, "pushed": True}
 
 
 @app.route("/", methods=["GET"])
