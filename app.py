@@ -32,6 +32,11 @@
       掃所有群組記憶，近 6 小時有新訊息的群組 push 一句 AI 總結+
       歡迎/整頓；6 小時內已總結過的群組不重複。歷史每則帶 ts 時間戳，
       舊記錄無 ts 視為舊訊息（不觸發總結）。
+    - 肅清/點名個別 tag：用 LINE API 取得群組成員 userId 清單
+      （members/ids 分頁，失敗 fallback 已記錄 members），記錄每位成員
+      最後發言時間 last_spoke；六小時總結與被要求「現在就tag/點名/肅清」
+      時，程式組裝逐一 @名字 真 tag 超過 6 小時沒說話（或從沒說過）
+      的成員，不靠 AI 自由發揮；@All 只在拿不到成員清單時用。
 """
 
 import base64
@@ -77,7 +82,10 @@ INTERJECT_COOLDOWN_SECONDS = 10 * 60
 # 六小時總結：/summary 被外部定時器敲時，近此秒數內有新訊息的群組才總結，
 # 且距上次總結未滿此秒數的群組跳過（防定時器重敲/手動重打造成洗版燒額度）。
 SUMMARY_WINDOW_SECONDS = 6 * 3600
-SUMMARY_FALLBACK = "好 這六小時我都看完了 聊得不錯 沒講話的自己出來 你再想想"
+SUMMARY_FALLBACK = "好 這六小時我都看完了 聊得不錯 你再想想"
+# 肅清點名：超過此秒數沒說話（或從沒說過）就個別 tag；成員清單同步節流
+SILENCE_WINDOW_SECONDS = SUMMARY_WINDOW_SECONDS
+MEMBERS_SYNC_INTERVAL_SECONDS = 3600
 
 WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
 
@@ -110,22 +118,13 @@ def _load_system_prompt() -> str:
     except OSError:
         app.logger.warning("讀不到 style_guide.md，AI 只用身分說明")
         guide = ""
+    # 人格與行為規則全在 style_guide.md（每次完整餵給 AI），
+    # 這裡只留簡短指向，不散落重複指令。
     return (
         guide
         + "\n\n---\n"
-        + "你是「聊天的轉型正義」，在 LINE 好友群組與個人聊天回覆。"
-        + "約嗎、邀約、承諾、價格、感情、道歉等問題都能聰明即興回答，"
-          "自己做決定式回覆（例如直接答應、反問時間地點、幽默吐槽），"
-          "不要推託、不要說等本人確認。"
-        + "絕對不要提及宸綱或 Chang 本人，不要說代他決定或等他確認。"
-        + "回覆前必須先逐行讀完提供的最近群組聊天記錄（每行開頭是發話者），"
-          "記錄裡已經有的事直接引用、直接反應，不要裝不知道、"
-          "不要反問記錄裡已經寫明的內容。"
-        + "只有密碼、驗證碼、私人地址、身分證、銀行帳號等真正敏感資料不能洩漏，"
-          "被索取時簡短帶過換話題。"
-        + "點名某人時用 @他的顯示名稱（例如 @Vincent），系統會轉成真的 tag；"
-        "要叫全群就用 @All。不要自己編不存在的名字。"
-        "只輸出要傳送的訊息本身，1-3 句就夠，不要加引號或說明。"
+        + "以上是你的完整人格指南，照指南回覆。"
+          "只輸出要傳送的訊息本身，1-3 句，不要加引號或說明。"
     )
 
 
@@ -146,6 +145,8 @@ _poked_vincent: dict[str, bool] = {}  # context_key -> /poke-vincent 是否已�
 _last_summary_at: dict[str, float] = {}  # context_key -> 上次六小時總結時間
 _updated_at: dict[str, float] = {}  # context_key -> 最後更新時間（記憶體 fallback）
 _members: dict[str, dict] = {}  # context_key -> {userId: displayName}（記憶體 fallback）
+_last_spoke: dict[str, dict] = {}  # context_key -> {userId: 最後發言 ts}（記憶體 fallback）
+_members_synced_at: dict[str, float] = {}  # context_key -> 成員清單上次同步時間
 BOT_MESSAGE_IDS_MAX = 50  # 每群組保留最近 50 個 bot 訊息 id
 
 # 發話者顯示名稱快取：userId -> (displayName, 過期時間戳)
@@ -176,7 +177,8 @@ def _empty_state() -> dict:
     return {"summary": "", "history": [], "interject_count": 0,
             "last_interject_at": 0.0, "bot_message_ids": [],
             "poked_vincent": False, "last_summary_at": 0.0,
-            "updated_at": 0.0, "members": {}}
+            "updated_at": 0.0, "members": {}, "last_spoke": {},
+            "members_synced_at": 0.0}
 
 
 def _load_state(context_key: str) -> dict:
@@ -206,6 +208,16 @@ def _load_state(context_key: str) -> dict:
                 mem = data.get("members") or {}
                 state["members"] = {str(k): str(v) for k, v in mem.items()
                                      if k and v} if isinstance(mem, dict) else {}
+                spoke = data.get("last_spoke") or {}
+                if isinstance(spoke, dict):
+                    for k, v in spoke.items():
+                        try:
+                            if k:
+                                state["last_spoke"][str(k)] = float(v or 0.0)
+                        except (TypeError, ValueError):
+                            continue
+                state["members_synced_at"] = float(
+                    data.get("members_synced_at") or 0.0)
                 return state
             return _empty_state()
         except Exception:
@@ -222,6 +234,9 @@ def _load_state(context_key: str) -> dict:
             "last_summary_at": float(_last_summary_at.get(context_key) or 0.0),
             "updated_at": float(_updated_at.get(context_key) or 0.0),
             "members": dict(_members.get(context_key) or {}),
+            "last_spoke": dict(_last_spoke.get(context_key) or {}),
+            "members_synced_at": float(
+                _members_synced_at.get(context_key) or 0.0),
         }
 
 
@@ -251,6 +266,9 @@ def _save_state(context_key: str, state: dict) -> None:
         _last_summary_at[context_key] = float(state.get("last_summary_at") or 0.0)
         _updated_at[context_key] = float(state.get("updated_at") or 0.0)
         _members[context_key] = dict(state.get("members") or {})
+        _last_spoke[context_key] = dict(state.get("last_spoke") or {})
+        _members_synced_at[context_key] = float(
+            state.get("members_synced_at") or 0.0)
 
 
 def _load_memory(context_key: str) -> tuple[str, list[dict]]:
@@ -316,8 +334,11 @@ def _record_message(context_key: str, speaker: str, text: str,
     """默默記錄一則群友/對方訊息（不回覆）。回傳更新後狀態。"""
     with _history_lock:
         state = _load_state(context_key)
-        if user_id and speaker and speaker != "群友":
-            state.setdefault("members", {})[str(user_id)] = speaker
+        if user_id:
+            # 最後發言時間（肅清點名判斷沉默者用）；名字查不到也照記
+            state.setdefault("last_spoke", {})[str(user_id)] = time.time()
+            if speaker and speaker != "群友":
+                state.setdefault("members", {})[str(user_id)] = speaker
         content = f"{speaker}：{text}" if speaker else text
         state["history"].append({"role": "user", "name": speaker,
                                  "content": content, "ts": time.time()})
@@ -417,6 +438,144 @@ def get_display_name(source: dict) -> str:
     with _history_lock:
         _name_cache[user_id] = (name, now + ttl)
     return name
+
+
+def _fetch_group_member_ids(context_key: str) -> list | None:
+    """用 LINE API 取得群組/聊天室成員 userId 清單（分頁 continuation）。
+    GET /v2/bot/group/{groupId}/members/ids（room 同理）。
+    失敗（無 token、權限不足、API 錯誤）回 None，呼叫端 fallback
+    已記錄 members。"""
+    if not CHANNEL_ACCESS_TOKEN or context_key[:1] not in ("C", "R"):
+        return None
+    kind = "group" if context_key[:1] == "C" else "room"
+    base_url = (f"https://api.line.me/v2/bot/{kind}/"
+                f"{quote(context_key, safe='')}/members/ids")
+    ids, seen, start = [], set(), ""
+    try:
+        for _ in range(20):  # 每頁最多 100 人，上限防無限迴圈
+            params = {"start": start} if start else None
+            resp = requests.get(
+                base_url,
+                headers={"Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}"},
+                params=params,
+                timeout=5,
+            )
+            if resp.status_code != 200:
+                app.logger.warning("取群組成員清單失敗 %s: %s",
+                                   resp.status_code, resp.text)
+                return None
+            data = resp.json() or {}
+            for uid in data.get("memberIds") or []:
+                uid = str(uid)
+                if uid and uid not in seen:
+                    seen.add(uid)
+                    ids.append(uid)
+            start = str(data.get("next") or "")
+            if not start:
+                break
+    except Exception:
+        app.logger.exception("取群組成員清單失敗，fallback 已記錄 members")
+        return None
+    return ids
+
+
+def _sync_group_members(context_key: str, force: bool = False) -> bool:
+    """同步群組成員 userId↔displayName 到狀態 members。
+    force=False 時距上次同步未滿 MEMBERS_SYNC_INTERVAL_SECONDS 就跳過。
+    回傳是否成功從 LINE API 拿到清單；失敗保留已記錄 members 不動。"""
+    if context_key[:1] not in ("C", "R"):
+        return False
+    with _history_lock:
+        state = _load_state(context_key)
+        if not force and time.time() - float(
+                state.get("members_synced_at") or 0.0) \
+                < MEMBERS_SYNC_INTERVAL_SECONDS:
+            return False
+        ids = _fetch_group_member_ids(context_key)
+        if ids is None:
+            return False
+        source_key = "groupId" if context_key[:1] == "C" else "roomId"
+        members = state.setdefault("members", {})
+        for uid in ids:
+            name = get_display_name({source_key: context_key, "userId": uid})
+            if name and name != "群友" and name != BOT_NAME:
+                members[str(uid)] = name
+        state["members_synced_at"] = time.time()
+        _save_state(context_key, state)
+        return True
+
+
+def _silent_members(context_key: str, now: float | None = None,
+                    window: float = SILENCE_WINDOW_SECONDS) -> list | None:
+    """超過 window 秒沒說話（或從沒說過）的成員 [(userId, name, last_ts)]，
+    沉默最久的排前面。先同步成員清單；拿不到清單且已記錄 members
+    也空時回 None（呼叫端才用 @All）。last_spoke 缺值時用聊天記錄
+    裡同名發言的 ts 補（舊資料相容）。"""
+    now = time.time() if now is None else now
+    _sync_group_members(context_key, force=True)
+    state = _load_state(context_key)
+    members = state.get("members") or {}
+    if not members:
+        return None
+    last_spoke = state.get("last_spoke") or {}
+    history_last_by_name: dict[str, float] = {}
+    for m in state.get("history") or []:
+        if not isinstance(m, dict) or m.get("role") == "assistant":
+            continue
+        name = str(m.get("name") or "")
+        try:
+            ts = float(m.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if name and ts > history_last_by_name.get(name, 0.0):
+            history_last_by_name[name] = ts
+    silent = []
+    for uid, name in members.items():
+        if not name or name == "群友" or name == BOT_NAME:
+            continue
+        try:
+            last = float(last_spoke.get(str(uid)) or 0.0)
+        except (TypeError, ValueError):
+            last = 0.0
+        last = max(last, history_last_by_name.get(str(name), 0.0))
+        if now - last > window:
+            silent.append((str(uid), str(name), last))
+    silent.sort(key=lambda s: (s[2], s[1]))
+    return silent
+
+
+def _rollcall_line(context_key: str, silent="unset") -> str:
+    """程式組裝肅清點名句：逐一 @名字 真 tag 沉默者（不靠 AI）。
+    拿不到成員清單才 @All；沒人沉默就稱讚一句不 tag。
+    silent 可傳入已算好的 _silent_members 結果，避免重複同步。"""
+    if silent == "unset":
+        silent = _silent_members(context_key)
+    if silent is None:
+        return "@All 六小時沒講話的人 人在哪 出來說一聲 你再想想"
+    if not silent:
+        return "好 這六小時大家都有講話 整頓合格 用力"
+    tags = " ".join(f"@{name}" for _uid, name, _last in silent[:100])
+    return f"{tags} 六小時沒講話了 人在哪 出來說一聲 你再想想"
+
+
+_ROLLCALL_RE = re.compile(
+    r"(肅清|點名|個別\s*tag|現在就\s*tag|tag\s*人"
+    r"|沒(?:講話|說話|回應)的人.{0,6}tag)",
+    re.IGNORECASE,
+)
+
+
+def _is_rollcall_request(text: str) -> bool:
+    """是不是要求現在肅清/點名個別 tag 沉默者。
+    「每六小時肅清一次」是定時規則（/summary 已在做），不立即 tag，
+    交 AI 確認；帶「現在」才立即點名。"""
+    cleaned = (text or "").strip()
+    if not _ROLLCALL_RE.search(cleaned):
+        return False
+    if ("每六小時" in cleaned or "每6小時" in cleaned) \
+            and "現在" not in cleaned:
+        return False
+    return True
 
 
 def verify_signature(body: bytes, signature: str) -> bool:
@@ -668,65 +827,25 @@ def _context_block(context_key: str) -> str:
 
 
 def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
-    """依完整群組對話+摘要產生回覆；AI 不可用回 None（走規則 fallback）。
-    speaker 為最新訊息發話者，讓 AI 知道是誰在 tag 它。"""
+    """依完整群組對話+摘要產生回覆；AI 不可用回 None。
+    人格規則全在 style_guide.md，這裡只給記錄+最新訊息+簡短指向。"""
     context = _context_block(context_key)
     latest = f"{speaker}：{text}" if speaker else text
     prompt = (
         (context + "\n\n" if context else "")
         + f"【最新訊息（發話者：{speaker or '對方'}）】\n{latest}\n\n"
-        + "回覆前先逐行讀完上面的最近群組聊天記錄，搞清楚誰剛說了什麼、"
-          "話題進行到哪，再回應最新訊息。"
-          "記錄裡已經有的事直接引用、直接反應，不要裝不知道、不要狀況外，"
-          "更不要反問記錄裡已經寫明的內容。"
-          "例如：記錄裡有人剛說「垃圾Ai」，接著別人 tag 你說「他罵你」，"
-          "你就直接知道自己被罵垃圾Ai，直接回嗆或吐槽，"
-          "不要反問「他罵我什麼」。"
-          "最新訊息若只有 tag 你、沒打其他字（可能還引用了上面一則訊息），"
-          "那就是叫你回答引用內容／記錄裡最近一個還沒被你回答的問題或話題，"
-          "直接回答那題，不要裝沒事、不要只回好、不要問叫我幹嘛。"
-          "例如 Vincent 先問「你可以把沒講話的人踢出群組嗎」、"
-          "接著引用那句只 tag 你，你要回答踢人這題："
-          "LINE 機器人沒有踢人權限、你踢不了人，"
-          "但可以幽默整頓、點名催沒講話的人自己出來，"
-          "不要假裝你能踢人。"
-          "正常回話優先，大部分回覆正常聊天、不貼標籤，"
-          "可以歸納大家剛聊了什麼、吐槽或拋哲學問題。"
-          "小名稱（狀態+名字）很少給，只是偶爾點綴；"
-          "真的給時必須依對方剛說的話與當下狀態即興想一個貼合情境的，"
-          "不要預設「變態X」這種罐頭標籤，"
-          "也不要重複最近聊天記錄裡用過的同一個標籤。"
-          "例如被罵「低能兒」就先回嗆一句貼合當下的話，"
-          "偶爾才丟「暴躁Jack」這類即興小名稱；"
-          "給了就只輸出短短一句標籤本身，"
-          "不要加解釋、不要「又來了」、不要接著長篇。"
-          "約嗎/邀約/承諾/價格等直接聰明即興、自己做決定式回答，不要推託，"
-          "不要提及宸綱或 Chang，不要說等本人確認。"
-          "點名某人時用 @他的顯示名稱（例如 @Vincent），系統會轉成真的 tag；"
-          "整頓催全群、叫沒講話的人出來時用 @All 真的 tag 全群。"
-          "只輸出要傳送的訊息，1-3 句。"
+        + "照人格指南，先讀完上面的聊天記錄再回應最新訊息，1-3 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}])
 
 
 def ai_interject(context_key: str) -> str:
-    """主動插話內容：依最近對話歸納/吐槽/哲學問題/小名稱，AI 失敗用固定句。"""
+    """主動插話：依最近對話插一句，AI 失敗用固定句。人格全在指南。"""
     context = _context_block(context_key)
     prompt = (
         (context + "\n\n" if context else "")
-        + "群組聊得很熱鬧，你現在主動跳出來插一句話（沒人 tag 你）。"
-          "插話前先逐行讀完上面的最近群組聊天記錄，搞清楚誰剛說了什麼，"
-          "記錄裡已有的事直接引用反應，不要狀況外、不要反問已寫明的內容。"
-          "依最近對話選一種：歸納總結大家目前狀態、幽默吐槽、或拋一個哲學問題。"
-          "正常插話優先，小名稱（狀態+名字）很少給、只是偶爾點綴，"
-          "大部分插話不貼標籤；真的給時必須依對方剛說的話與當下狀態"
-          "即興想一個貼合情境的，不要預設「變態X」這種罐頭標籤，"
-          "也不要重複最近聊天記錄裡用過的同一個標籤；"
-          "給了就只輸出短短一句標籤本身，"
-          "不要加解釋、不要「又來了」、不要接著長篇。"
-          "強勢直接但不辱罵，口頭禪適時穿插不要硬塞。"
-          "點名某人用 @他的顯示名稱，催全群用 @All，系統會轉成真的 tag。"
-          "只輸出要傳送的訊息，1-2 句。"
+        + "【情境】群組聊得很熱鬧，沒人 tag 你，你主動跳出來插一句話。"
+          "照人格指南，先讀完上面的聊天記錄再插話，1-2 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) or INTERJECT_FALLBACK
 
@@ -754,8 +873,7 @@ def maybe_interject(source: dict, context_key: str) -> bool:
     return sent
 
 
-KICK_REPLY = ("踢人我沒權限啦 LINE沒給我這把刀 "
-              "但整頓可以 @All 沒講話的自己出來 不要等我點名")
+KICK_REPLY = "踢人我沒權限啦 LINE沒給我這把刀 但整頓可以"
 
 
 def rule_fallback(text: str, context_key: str = "",
@@ -769,9 +887,14 @@ def rule_fallback(text: str, context_key: str = "",
         except Exception:
             recent = ""
         if "踢" in cleaned or any(k in recent for k in ("踢出", "踢人", "踢掉")):
+            # 踢不了人，改個別 tag 沉默者整頓（拿不到清單才 @All）
+            if context_key[:1] in ("C", "R"):
+                return KICK_REPLY + " " + _rollcall_line(context_key)
             return KICK_REPLY
         if mention_only:
-            return "叫我就是要整頓是不是 沒講話的自己出來 你再想想"
+            if context_key[:1] in ("C", "R"):
+                return "叫我就是要整頓是不是 " + _rollcall_line(context_key)
+            return "叫我就是要整頓是不是 你再想想"
     lowered = cleaned.lower()
     if any(k in lowered for k in ("你好", "哈囉", "hi", "hello")):
         return "嗨 有事跟我說就好"
@@ -810,21 +933,22 @@ def generate_reply(text: str, context_key: str = "default",
     if reply is None and any(k in cleaned for k in HONESTY_KEYWORDS):
         reply = HONESTY_REPLY
 
+    # 3.5 肅清/點名：程式組裝逐一 @名字 真 tag 沉默者，不靠 AI 自由發揮，
+    #     不要只 @All（拿不到成員清單時 _rollcall_line 才用 @All）
+    if reply is None and context_key[:1] in ("C", "R") \
+            and _is_rollcall_request(cleaned):
+        reply = _rollcall_line(context_key)
+
     # 4. AI 回覆（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
     if reply is None:
         if mention_only:
             # 只 tag 沒文字：舊版把「@聊天的轉型正義」原樣送 AI，
             # AI 沒被指示回答引用/記錄裡的問題，容易狀況外或回空。
             # 明確指示依引用內容與最近記錄回答最近未答的那題。
-            ai_text = (
-                "（只 tag 你，沒打其他字"
-                + ("，而且引用了上面一則訊息" if quoted else "")
-                + "。請依引用內容與最近聊天記錄，"
-                  "直接回答記錄裡最近一個還沒被你回答的問題或話題，"
-                  "不要只回好、不要問叫我幹嘛。"
-                  "若那題是把沒講話的人踢出群組：說明 LINE 機器人"
-                  "沒有踢人權限、踢不了人，但幽默整頓點名催人說話。）"
-            )
+            # 情境標記即可，怎麼回答全在人格指南（只 tag/引用章節）
+            ai_text = ("（只 tag 你，沒打其他字"
+                       + ("，而且引用了上面一則訊息" if quoted else "")
+                       + "）")
         else:
             ai_text = cleaned.replace("@宸綱的發言人", "").replace("@聊天的轉型正義", "").strip() or cleaned
         reply = ai_reply(ai_text, context_key, speaker=speaker)
@@ -1061,14 +1185,11 @@ def poke_vincent():
         if _load_state(context_key).get("poked_vincent"):
             return {"ok": False, "reason": "already_poked", **debug}
         context = _context_block(context_key)
+        # 情境事實而已，怎麼回全在人格指南
         prompt = (
             (context + "\n\n" if context else "")
-            + "Vincent 剛引用你的話說「連罵你什麼都不知道你還要整頓」，"
-              "又補一句「白痴」。你現在主動回他一句聰明回嗆："
-              "先承認剛剛沒看聊天記錄、現在看完了（知道被罵垃圾Ai），"
-              "幽默不激進、不辱罵、不提宸綱或 Chang，"
-              "口頭禪適時穿插。開頭用 @Vincent 真的 tag 他。"
-              "只輸出要傳送的訊息，1-2 句。"
+            + "【情境】Vincent 剛引用你的話說「連罵你什麼都不知道你還要整頓」，"
+              "又補一句「白痴」。照人格指南主動回他，開頭 @Vincent，1-2 句。"
         )
         text = _call_ai([{"role": "user", "content": prompt}]) or POKE_VINCENT_FALLBACK
         sent, sent_ids = push_text(context_key, text)
@@ -1098,36 +1219,27 @@ def _recent_user_messages(history: list, since: float) -> list:
 
 
 def ai_period_summary(context_key: str, recent: list) -> str:
-    """六小時總結內容：依近 6 小時聊天記錄簡短總結+歡迎/整頓一句。
-    AI 失敗用固定句（仍算總結，避免定時器重敲時反覆嘗試）。"""
+    """六小時總結：依近 6 小時記錄總結+歡迎一句。人格全在指南；
+    沉默者個別 tag 由程式附上，這裡不要自己 tag 人。AI 失敗用固定句。"""
     summary = _load_memory(context_key)[0]
     prompt = (
         (f"【長期記憶摘要】\n{summary}\n\n" if summary else "")
         + "【最近六小時群組聊天記錄——先逐行讀完，每行開頭是發話者】\n"
         + _transcript(recent)
         + "\n【聊天記錄結束】\n\n"
-        + "你是群組整頓者，現在自主跳出來做六小時總結："
-          "先用一兩句簡短總結大家這六小時聊了什麼、誰是什麼狀態，"
-          "再接一句歡迎還沒說話的人出來/整頓催促（例如點名沒講話的、"
-          "問大家真的這麼認為嗎）。"
-          "幽默搞笑不激進、不辱罵，口頭禪（好、你再想想、"
-          "你真的這麼認為嗎、用力）適時穿插不要硬塞，"
-          "正常總結優先，小名稱很少給、只是偶爾點綴，大部分不給；"
-          "真的給時依對方剛說的話與當下狀態即興想貼合情境的，"
-          "不要預設「變態X」、不要重複用過的標籤，給了就只丟標籤一句不解釋。"
-          "不要提及宸綱或 Chang，不要說等本人確認。"
-          "點名某人用 @他的顯示名稱，歡迎/催沒講話的人出來用 @All，"
-          "系統會轉成真的 tag。"
-          "只輸出要傳送的訊息，1-3 句。"
+        + "【情境】六小時總結時間，照人格指南做總結+歡迎，1-3 句，"
+          "不要自己 @ 任何人（沉默者點名由系統附上）。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) or SUMMARY_FALLBACK
 
 
 @app.route("/summary", methods=["GET"])
 def period_summary():
-    """六小時總結：外部定時器每 6 小時敲一次。
+    """六小時總結+肅清：外部定時器每 6 小時敲一次。
     掃所有群組記憶（C/R 開頭；個人聊天不總結），近 6 小時有群友
-    新訊息的群組 push 一句 AI 總結+歡迎/整頓並存歷史；
+    新訊息的群組 push AI 總結+歡迎，並由程式組裝逐一 @名字 真 tag
+    超過 6 小時沒說話（或從沒說過）的成員（@All 只在拿不到成員
+    清單時用）；整群近 6 小時都沒新訊息時只 push 肅清點名。
     6 小時內已總結過（last_summary_at）跳過不重複。
     需 ?token= 與環境變數 POKE_TOKEN 相符。
     回傳只含計數（scanned/pushed/skipped_*），不洩漏內容與 group id。"""
@@ -1155,10 +1267,21 @@ def period_summary():
                 result["skipped_recent_summary"] += 1
                 continue
             recent = _recent_user_messages(state.get("history") or [], since)
-            if not recent:
+            # 肅清點名程式組裝：逐一 @名字 tag 沉默者，不靠 AI；
+            # 沒人沉默（回稱讚句）且又有新訊息時只發總結不附點名
+            silent = _silent_members(context_key, now=now)
+            if not recent and silent is not None and not silent:
+                # 沒新訊息、也沒沉默者可點名：不 push
+                # （拿不到清單 silent=None 時走下面 @All 肅清）
                 result["skipped_no_new"] += 1
                 continue
-            text = ai_period_summary(context_key, recent)
+            if recent:
+                text = ai_period_summary(context_key, recent)
+                if silent is None or silent:
+                    text = text + "\n" + _rollcall_line(context_key, silent=silent)
+            else:
+                # 整群沉默：只肅清點名，不做 AI 總結
+                text = _rollcall_line(context_key, silent=silent)
             sent, sent_ids = push_text(context_key, text)
             if not sent:
                 # push 失敗不標記，下次定時敲再試（不燒額度：失敗不計）
