@@ -129,6 +129,7 @@ _summaries: dict[str, str] = {}
 _interject_state: dict[str, dict] = {}  # context_key -> {count, last_at}
 _bot_message_ids: dict[str, list] = {}  # context_key -> 最近 bot 訊息 id（引用觸發用）
 _poked_vincent: dict[str, bool] = {}  # context_key -> /poke-vincent 是否已推過
+_updated_at: dict[str, float] = {}  # context_key -> 最後更新時間（記憶體 fallback）
 BOT_MESSAGE_IDS_MAX = 50  # 每群組保留最近 50 個 bot 訊息 id
 
 # 發話者顯示名稱快取：userId -> (displayName, 過期時間戳)
@@ -158,7 +159,7 @@ def _redis_command(command: list) -> object:
 def _empty_state() -> dict:
     return {"summary": "", "history": [], "interject_count": 0,
             "last_interject_at": 0.0, "bot_message_ids": [],
-            "poked_vincent": False}
+            "poked_vincent": False, "updated_at": 0.0}
 
 
 def _load_state(context_key: str) -> dict:
@@ -167,16 +168,23 @@ def _load_state(context_key: str) -> dict:
         try:
             raw = _redis_command(["GET", f"bot_memory:{context_key}"])
             if raw:
-                data = json.loads(raw)
+                # Upstash 回傳通常是 JSON 字串；容忍已解析 dict / 雙重編碼字串
+                data = raw if isinstance(raw, dict) else json.loads(raw)
+                if isinstance(data, str):
+                    data = json.loads(data)
+                if not isinstance(data, dict):
+                    return _empty_state()
                 state = _empty_state()
                 state["summary"] = data.get("summary") or ""
-                state["history"] = list(data.get("history") or [])
+                hist = data.get("history") or []
+                state["history"] = list(hist) if isinstance(hist, list) else []
                 state["interject_count"] = int(data.get("interject_count") or 0)
                 state["last_interject_at"] = float(data.get("last_interject_at") or 0.0)
                 state["bot_message_ids"] = [
                     str(i) for i in (data.get("bot_message_ids") or [])
                 ][-BOT_MESSAGE_IDS_MAX:]
                 state["poked_vincent"] = bool(data.get("poked_vincent"))
+                state["updated_at"] = float(data.get("updated_at") or 0.0)
                 return state
             return _empty_state()
         except Exception:
@@ -190,10 +198,12 @@ def _load_state(context_key: str) -> dict:
             "last_interject_at": float(interject.get("last_at") or 0.0),
             "bot_message_ids": list(_bot_message_ids.get(context_key) or []),
             "poked_vincent": bool(_poked_vincent.get(context_key)),
+            "updated_at": float(_updated_at.get(context_key) or 0.0),
         }
 
 
 def _save_state(context_key: str, state: dict) -> None:
+    state["updated_at"] = time.time()  # 供掃描時判斷最近活躍的群組
     state["history"] = state["history"][-HISTORY_MAX:]
     state["bot_message_ids"] = list(state.get("bot_message_ids") or [])[-BOT_MESSAGE_IDS_MAX:]
     if _upstash_enabled():
@@ -215,6 +225,7 @@ def _save_state(context_key: str, state: dict) -> None:
         }
         _bot_message_ids[context_key] = list(state["bot_message_ids"])
         _poked_vincent[context_key] = bool(state.get("poked_vincent"))
+        _updated_at[context_key] = float(state.get("updated_at") or 0.0)
 
 
 def _load_memory(context_key: str) -> tuple[str, list[dict]]:
@@ -229,8 +240,11 @@ def _get_history(context_key: str) -> list[dict]:
 def _transcript(history: list[dict]) -> str:
     """把 history 轉成逐行對話紀錄，標明每句是誰說的。"""
     lines = []
-    for m in history:
-        content = m.get("content", "")
+    for m in history or []:
+        if not isinstance(m, dict):  # 舊格式字串等，容忍不掛
+            lines.append(str(m or ""))
+            continue
+        content = str(m.get("content") or "")
         if m.get("role") == "assistant":
             lines.append(f"聊天的轉型正義（你）：{content}")
         elif m.get("name"):
@@ -712,14 +726,28 @@ def callback():
 def _all_context_keys() -> list:
     """列出所有記憶 context_key（Upstash SCAN bot_memory:*；記憶體 fallback）。"""
     if _upstash_enabled():
-        keys, cursor = [], "0"
+        keys, seen, cursor = [], set(), "0"
         try:
-            for _ in range(20):  # 上限防無限迴圈
+            for _ in range(100):  # 上限防無限迴圈
                 result = _redis_command(
                     ["SCAN", cursor, "MATCH", "bot_memory:*", "COUNT", "100"])
-                cursor, batch = str(result[0]), result[1] or []
-                keys += [k[len("bot_memory:"):] for k in batch
-                         if isinstance(k, str) and k.startswith("bot_memory:")]
+                # Upstash REST 回傳 [cursor, [key, ...]]；cursor 可能是 int 或 str
+                if not isinstance(result, (list, tuple)) or len(result) < 2:
+                    raise ValueError(f"SCAN 回傳格式異常: {type(result).__name__}")
+                cursor = str(result[0])
+                batch = result[1] or []
+                if isinstance(batch, str):  # 容忍單一 key 字串
+                    batch = [batch]
+                for k in batch:
+                    if isinstance(k, bytes):
+                        k = k.decode("utf-8", "ignore")
+                    if not isinstance(k, str):
+                        continue
+                    # key 可能是完整 bot_memory:<id>，也容忍已去掉前綴
+                    context_key = k[len("bot_memory:"):] if k.startswith("bot_memory:") else k
+                    if context_key and context_key not in seen:
+                        seen.add(context_key)
+                        keys.append(context_key)
                 if cursor == "0":
                     break
             return keys
@@ -729,32 +757,92 @@ def _all_context_keys() -> list:
         return list(_histories.keys())
 
 
-def _find_vincent_group() -> str | None:
-    """找最近有 Vincent 發言的群組（Vincent 發言在歷史中位置最靠後者）。"""
-    best_key, best_pos = None, -1
-    for context_key in _all_context_keys():
-        history = _load_state(context_key)["history"]
+_POKE_KEYWORDS = ("連罵你什麼都不知道", "白痴")
+
+
+def _history_entry_text(m) -> tuple[str, str]:
+    """容忍 history 各種格式，回傳 (name, content) 字串。"""
+    if isinstance(m, dict):
+        return str(m.get("name") or ""), str(m.get("content") or "")
+    if isinstance(m, str):
+        return "", m
+    return "", str(m or "")
+
+
+def _select_poke_group() -> dict:
+    """掃所有 bot_memory:* 選要 push 的群組。
+
+    優先序：含關鍵句（連罵你什麼都不知道/白痴）> 含 Vincent（名字或內容，
+    不分大小寫；名稱查不到時會存成「群友」，所以關鍵句比名字可靠）
+    > 最近更新的群組（updated_at，其次歷史長度）> 任一群組 key。
+    群組 key 以 C（group）/R（room）開頭；個人 U 開頭只在完全沒群組時才用。
+    回傳 {context_key, scanned, matched, fallback}，不含任何聊天內容。
+    """
+    keys = _all_context_keys()
+    best = None  # (score, updated_at, history_len, context_key)
+    recent = None  # (is_group, updated_at, history_len, context_key)
+    for context_key in keys:
+        try:
+            state = _load_state(context_key)
+        except Exception:
+            app.logger.exception("掃描讀狀態失敗，跳過一個 key")
+            continue
+        history = state.get("history") or []
+        if not isinstance(history, list):
+            history = []
+        summary = str(state.get("summary") or "")
+        updated = float(state.get("updated_at") or 0.0)
+        is_group = 1 if context_key[:1] in ("C", "R") else 0
+        cand_recent = (is_group, updated, len(history), context_key)
+        if recent is None or cand_recent[:3] >= recent[:3]:
+            recent = cand_recent
+        score = -1
+        if any(kw in summary for kw in _POKE_KEYWORDS):
+            score = max(score, 200)
+        if "vincent" in summary.lower():
+            score = max(score, 100)
         for i, m in enumerate(history):
-            if m.get("name") == "Vincent" or \
-                    str(m.get("content", "")).startswith("Vincent："):
-                if i >= best_pos:
-                    best_key, best_pos = context_key, i
-    return best_key
+            name, content = _history_entry_text(m)
+            if any(kw in content for kw in _POKE_KEYWORDS):
+                score = max(score, 200 + i)
+            elif "vincent" in name.lower() or "vincent" in content.lower():
+                score = max(score, 100 + i)
+        if score >= 0:
+            cand = (score, updated, len(history), context_key)
+            if best is None or cand[:3] >= best[:3]:
+                best = cand
+    if best is not None:
+        return {"context_key": best[3], "scanned": len(keys),
+                "matched": True, "fallback": False}
+    if recent is not None:
+        return {"context_key": recent[3], "scanned": len(keys),
+                "matched": False, "fallback": True}
+    return {"context_key": None, "scanned": len(keys),
+            "matched": False, "fallback": False}
+
+
+def _find_vincent_group() -> str | None:
+    """相容舊介面：回傳 _select_poke_group 選到的 context_key。"""
+    return _select_poke_group()["context_key"]
 
 
 @app.route("/poke-vincent", methods=["GET"])
 def poke_vincent():
-    """一次性觸發：掃記憶找 Vincent 所在群組，push 回嗆一句，只推一次。
-    需 ?token= 與環境變數 POKE_TOKEN 相符。"""
+    """一次性觸發：掃記憶找 Vincent 所在群組（找不到退最近群組），
+    push 回嗆一句，只推一次。需 ?token= 與環境變數 POKE_TOKEN 相符。
+    回傳含 scanned/matched/fallback debug（不洩漏內容與 group id）。"""
     token = request.args.get("token", "")
     if not POKE_TOKEN or not hmac.compare_digest(token, POKE_TOKEN):
         abort(403)
     with _history_lock:
-        context_key = _find_vincent_group()
+        sel = _select_poke_group()
+        debug = {"scanned": sel["scanned"], "matched": sel["matched"],
+                 "fallback": sel["fallback"]}
+        context_key = sel["context_key"]
         if not context_key:
-            return {"ok": False, "reason": "no_vincent_group"}, 404
+            return {"ok": False, "reason": "no_group", **debug}, 404
         if _load_state(context_key).get("poked_vincent"):
-            return {"ok": False, "reason": "already_poked"}
+            return {"ok": False, "reason": "already_poked", **debug}
         context = _context_block(context_key)
         prompt = (
             (context + "\n\n" if context else "")
@@ -767,13 +855,13 @@ def poke_vincent():
         text = _call_ai([{"role": "user", "content": prompt}]) or POKE_VINCENT_FALLBACK
         sent, sent_ids = push_text(context_key, text)
         if not sent:
-            return {"ok": False, "reason": "push_failed"}, 502
+            return {"ok": False, "reason": "push_failed", **debug}, 502
         _append_assistant(context_key, text, reset_interject=True)
         _remember_bot_message_ids(context_key, sent_ids)
         state = _load_state(context_key)
         state["poked_vincent"] = True  # 只推一次，防重複呼叫
         _save_state(context_key, state)
-        return {"ok": True, "pushed": True}
+        return {"ok": True, "pushed": True, **debug}
 
 
 @app.route("/", methods=["GET"])
