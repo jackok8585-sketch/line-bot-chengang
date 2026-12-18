@@ -65,7 +65,7 @@ AI_PROVIDER = os.environ.get("AI_PROVIDER", "openai").strip().lower()
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
 _DEFAULT_MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-haiku-4-5"}
 AI_MODEL = os.environ.get("AI_MODEL", "") or _DEFAULT_MODELS.get(AI_PROVIDER, "")
-AI_MAX_TOKENS = 300  # 分析要講得完
+AI_MAX_TOKENS = 2000  # Opus 思考會吃額度，太小會空回覆走 fallback
 AI_TIMEOUT_SECONDS = 25  # LINE replyToken 約 1 分鐘時效，留緩衝
 
 UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
@@ -883,19 +883,36 @@ def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_token
             resp.status_code, AI_MODEL, resp.text[:2000],
         )
     resp.raise_for_status()
-    blocks = resp.json().get("content", [])
-    return "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+    data = resp.json()
+    blocks = data.get("content", [])
+    text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+    if not text:
+        app.logger.error(
+            "Anthropic 空回覆 model=%s stop_reason=%s usage=%s block_types=%s",
+            AI_MODEL, data.get("stop_reason"), data.get("usage"),
+            [b.get("type") for b in blocks],
+        )
+    return text
 
 
 def _call_ai(messages: list[dict]) -> str | None:
     if not AI_API_KEY:
         return None
     try:
+        result = None
         if AI_PROVIDER == "openai":
-            return _call_openai(messages) or None
-        if AI_PROVIDER == "anthropic":
-            return _call_anthropic(messages) or None
-        app.logger.warning("不支援的 AI_PROVIDER: %s", AI_PROVIDER)
+            result = _call_openai(messages)
+        elif AI_PROVIDER == "anthropic":
+            result = _call_anthropic(messages)
+        else:
+            app.logger.warning("不支援的 AI_PROVIDER: %s", AI_PROVIDER)
+            return None
+        if not result:
+            app.logger.error(
+                "AI 空回覆走 fallback（provider=%s model=%s max_tokens=%s）",
+                AI_PROVIDER, AI_MODEL, AI_MAX_TOKENS,
+            )
+        return result or None
     except Exception:
         app.logger.exception("AI 呼叫失敗（provider=%s）", AI_PROVIDER)
     return None
