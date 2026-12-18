@@ -29,7 +29,7 @@
       （summary + 最近 60 則 history，滿了自動摘要），未設定時用記憶體。
     - join 事件（被加入群組/聊天室）：發歡迎訊息。
     - 程式只做傳輸/記錄/tag 轉換：把人格指南（system prompt）+
-      事實（現在時間、群組名單、記錄起訖）+ 帶時間與發話者的完整
+      事實（現在時間、群組名單、對這群人的長期了解）+ 帶時間與發話者的完整
       最近記錄餵 Claude，判斷與說法（回什麼、總結什麼、點誰）全交
       Claude 融會貫通；程式不做沉默判斷、不檢查句型、不補 @名字。
       唯一保留的轉換：Claude 寫的 @名字 在送出時轉成 LINE 真 tag
@@ -901,19 +901,10 @@ def _recent_history_for_ai(history: list[dict], limit: int = 20,
 
 def _context_block(context_key: str) -> str:
     """餵給 Claude 的全部事實：現在時間、群組名單、可真 tag 名單、
-    記錄起訖、長期摘要、帶時間與發話者的最近記錄（20 則、自己只留 2 則）。判斷與說法
+    長期了解、長期摘要、帶時間與發話者的最近記錄（20 則、自己只留 2 則）。判斷與說法
     全交 Claude 依人格指南融會貫通，程式不下任何判斷。"""
     state = _load_state(context_key)
     summary, history = state.get("summary") or "", state.get("history") or []
-    stamps = []
-    for m in history or []:
-        if isinstance(m, dict):
-            try:
-                ts = float(m.get("ts") or 0.0)
-            except (TypeError, ValueError):
-                ts = 0.0
-            if ts:
-                stamps.append(ts)
     # 可真 tag 名單 = 已學到 userId 的成員（members values）
     # + 群組暱稱別名（aliases keys，從 mention 原文學到），
     # 顯示名稱一律換成暱稱再餵 Claude，跟記錄/名單同一套名字。
@@ -931,12 +922,8 @@ def _context_block(context_key: str) -> str:
              "群組名單：" + "、".join(SEED_ROSTER),
              "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")
              + "（要 tag 就寫 @暱稱）"]
-    if stamps:
-        facts.append(f"你的聊天記錄從 {_fmt_ts(min(stamps))} 開始，"
-                     f"最新一則 {_fmt_ts(max(stamps))}；"
-                     "開始記錄前的對話你看不到")
-    else:
-        facts.append("你手邊沒有帶時間的聊天記錄")
+    facts.append("你對這群人有長期了解：他們的個性、梗與往事都在"
+                 "你的人格指南裡，聊到舊事就自然用上，不要否認知道")
     parts = ["【事實】\n" + "\n".join(facts)]
     if summary:
         parts.append(f"【長期記憶摘要】\n{_nicknamed_text(summary)}")
