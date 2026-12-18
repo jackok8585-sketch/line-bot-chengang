@@ -65,7 +65,7 @@ AI_PROVIDER = os.environ.get("AI_PROVIDER", "openai").strip().lower()
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
 _DEFAULT_MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-haiku-4-5"}
 AI_MODEL = os.environ.get("AI_MODEL", "") or _DEFAULT_MODELS.get(AI_PROVIDER, "")
-AI_MAX_TOKENS = 100  # 回覆限 1-2 句，短才不制式
+AI_MAX_TOKENS = 300  # 分析要講得完
 AI_TIMEOUT_SECONDS = 25  # LINE replyToken 約 1 分鐘時效，留緩衝
 
 UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
