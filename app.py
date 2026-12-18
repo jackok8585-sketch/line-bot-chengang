@@ -82,7 +82,7 @@ INTERJECT_COOLDOWN_SECONDS = 10 * 60
 # 六小時總結：/summary 被外部定時器敲時，近此秒數內有新訊息的群組才總結，
 # 且距上次總結未滿此秒數的群組跳過（防定時器重敲/手動重打造成洗版燒額度）。
 SUMMARY_WINDOW_SECONDS = 6 * 3600
-SUMMARY_FALLBACK = "好 我看完了 你再想想"
+SUMMARY_FALLBACK = "好 你再想想"
 # 成員清單同步節流（只為 @名字 轉真 tag 學 userId）
 MEMBERS_SYNC_INTERVAL_SECONDS = 3600
 
@@ -118,9 +118,8 @@ HONESTY_REPLY = "我是自動回覆的助理，不是本人即時打的"
 
 INTERJECT_FALLBACK = "好 你們聊到這 我只問一句 你真的這麼認為嗎？"
 POKE_TOKEN = os.environ.get("POKE_TOKEN", "")
-POKE_VINCENT_FALLBACK = ("好 Vincent 我承認剛剛沒看記錄就回 現在看完了 "
-                         "人家罵我垃圾Ai 你補一句白痴 整頓先從我不狀況外開始 "
-                         "你再想想 下一句誰先冷靜")
+POKE_VINCENT_FALLBACK = ("好 Vincent 人家罵我垃圾Ai 你補一句白痴 "
+                         "整頓先從我不狀況外開始 你再想想 下一句誰先冷靜")
 
 
 def _load_system_prompt() -> str:
@@ -924,8 +923,7 @@ def _context_block(context_key: str) -> str:
     recent = _recent_history_for_ai(history)
     if recent:
         parts.append(
-            "【最近群組聊天記錄——回覆前必須先逐行讀完，每行開頭是時間與發話者，"
-            "最後一行就是最新訊息】\n"
+            "【最近聊天，每行開頭是時間與發話者，最後一行是最新訊息】\n"
             + _transcript(recent)
             + "\n【聊天記錄結束】"
         )
@@ -940,7 +938,7 @@ def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
     prompt = (
         (context + "\n\n" if context else "")
         + f"【最新訊息（發話者：{speaker or '對方'}）】\n{latest}\n\n"
-        + "照人格指南，先讀完上面的聊天記錄再回應最新訊息，1-2 句。"
+        + "照人格指南回應最新訊息，像群友接話，1-2 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}])
 
@@ -951,7 +949,7 @@ def ai_interject(context_key: str) -> str:
     prompt = (
         (context + "\n\n" if context else "")
         + "【情境】群組聊得很熱鬧，沒人 tag 你，你主動跳出來插一句話。"
-          "照人格指南，先讀完上面的聊天記錄再插話，1-2 句。"
+          "照人格指南插話，像群友接話，1-2 句。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) or INTERJECT_FALLBACK
 
@@ -1305,8 +1303,9 @@ def ai_period_summary(context_key: str) -> str:
     說什麼、總結什麼、點誰。程式不判斷沉默、不檢查句型。"""
     prompt = (
         _context_block(context_key)
-        + "\n\n【情境】定時器敲你了，六小時到，你自主跳出來說話。"
-          "照人格指南，先讀完記錄，自己決定回什麼、點誰，1-2 句。"
+        + "\n\n【情境】你自己想跳出來說句話。"
+          "照人格指南順著聊天接話，自己決定回什麼、點誰，1-2 句；"
+          "不要提定時、時間到了或讀記錄這類幕後的事。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) \
         or SUMMARY_FALLBACK
