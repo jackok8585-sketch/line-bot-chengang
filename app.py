@@ -48,7 +48,15 @@ import re
 import threading
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
+
+try:
+    from zoneinfo import ZoneInfo
+
+    TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+except Exception:  # 無 tzdata 時退回固定 UTC+8（台灣無夏令時間）
+    TAIPEI_TZ = timezone(timedelta(hours=8), "Asia/Taipei")
 
 import requests
 from flask import Flask, abort, request
@@ -333,7 +341,9 @@ def _fmt_ts(ts) -> str:
         ts = 0.0
     if not ts:
         return "時間不明"
-    return time.strftime("%m/%d %H:%M", time.localtime(ts))
+    # 伺服器（Render）是 UTC，一律換 Asia/Taipei 再顯示，
+    # 現在時間與聊天記錄時間戳同一時區，Claude 才不會差 8 小時。
+    return datetime.fromtimestamp(ts, TAIPEI_TZ).strftime("%m/%d %H:%M")
 
 
 def _is_bot_history_entry(m) -> bool:
@@ -944,7 +954,7 @@ def _context_block(context_key: str) -> str:
         alias = _nickname(str(alias or "").strip())
         if alias and alias not in ("群友", BOT_NAME) and alias not in taggable:
             taggable.append(alias)
-    facts = [f"現在時間：{_fmt_ts(time.time())}",
+    facts = [f"現在時間（Asia/Taipei）：{_fmt_ts(time.time())}",
              "群組名單：" + "、".join(SEED_ROSTER),
              "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")]
     parts = ["【事實】\n" + "\n".join(facts)]
