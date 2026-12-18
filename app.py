@@ -36,7 +36,7 @@
       （已知 userId；未知維持文字）。成員 userId 從發言/被 tag/
       members/ids 學到存起來，只為 tag 轉換。
     - GET /summary?token=...（外部定時器每 6 小時敲，force=1 立即敲）：
-      掃群組記憶，餵 Claude 自主說話並 push；6 小時內已敲過跳過。
+      掃群組記憶，餵 Claude 自主說話並 push；1 小時內已敲過跳過。
 """
 
 import base64
@@ -79,9 +79,9 @@ HISTORY_KEEP_AFTER_SUMMARY = 30
 INTERJECT_THRESHOLD = 15
 INTERJECT_COOLDOWN_SECONDS = 10 * 60
 
-# 六小時總結：/summary 被外部定時器敲時，近此秒數內有新訊息的群組才總結，
-# 且距上次總結未滿此秒數的群組跳過（防定時器重敲/手動重打造成洗版燒額度）。
-SUMMARY_WINDOW_SECONDS = 6 * 3600
+# /summary 防重複窗口：距上次總結未滿此秒數的群組跳過
+# （防定時器重敲/手動重打造成洗版燒額度；外部定時器仍每 6 小時敲）。
+SUMMARY_DEDUP_SECONDS = 1 * 3600
 SUMMARY_FALLBACK = "好 你再想想"
 # 成員清單同步節流（只為 @名字 轉真 tag 學 userId）
 MEMBERS_SYNC_INTERVAL_SECONDS = 3600
@@ -102,6 +102,31 @@ SEED_ALIASES = {
     "嘲凱": "Roy 朝凱",
     "Vincent": "Vincent",
 }
+
+# 顯示名稱 -> 暱稱：餵 Claude 前把記錄/事實裡的顯示名稱換成暱稱，
+# 讓他用同一套名字判斷誰說過話（記錄存的仍是顯示名稱，不動儲存）。
+DISPLAY_TO_NICKNAME = {display: nickname
+                       for nickname, display in SEED_ALIASES.items()
+                       if nickname != display}
+
+
+def _nickname(name: str) -> str:
+    """顯示名稱換暱稱；不在對照表就原樣回傳。"""
+    return DISPLAY_TO_NICKNAME.get((name or "").strip(), name)
+
+
+def _nicknamed_text(text: str) -> str:
+    """把文字裡出現的顯示名稱換成暱稱（發話者前綴、@提及、內文提及）。
+    英文顯示名稱用字界比對，避免誤傷含相同字母的英文字。"""
+    result = text or ""
+    for display, nickname in sorted(DISPLAY_TO_NICKNAME.items(),
+                                    key=lambda kv: len(kv[0]), reverse=True):
+        if display.isascii():
+            result = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(display)
+                            + r"(?![A-Za-z0-9_])", nickname, result)
+        else:
+            result = result.replace(display, nickname)
+    return result
 
 # 真正敏感資料：只攔截索取密碼/驗證碼/私人地址等祕密與個資，不洩漏。
 # 約嗎/邀約/承諾/價格/感情/道歉等一律不攔截，交 AI 聰明即興回覆。
@@ -326,7 +351,7 @@ def _transcript(history: list[dict]) -> str:
         if not isinstance(m, dict):  # 舊格式字串等，容忍不掛
             lines.append(str(m or ""))
             continue
-        content = str(m.get("content") or "")
+        content = _nicknamed_text(str(m.get("content") or ""))
         stamp = f"[{_fmt_ts(m.get('ts'))}] "
         if m.get("role") == "assistant":
             lines.append(f"{stamp}聊天的轉型正義（你）：{content}")
@@ -889,28 +914,23 @@ def _context_block(context_key: str) -> str:
                 ts = 0.0
             if ts:
                 stamps.append(ts)
-    # 可真 tag 名單 = 已學到 userId 的成員顯示名稱（members values）
-    # + 群組暱稱別名（aliases keys，從 mention 原文學到）。
-    # 顯示名稱可能與群組暱稱不同（如嘲凱的顯示名稱是 Roy），
-    # Claude 寫 @暱稱 或 @顯示名稱，送出時都轉得成真 tag。
+    # 可真 tag 名單 = 已學到 userId 的成員（members values）
+    # + 群組暱稱別名（aliases keys，從 mention 原文學到），
+    # 顯示名稱一律換成暱稱再餵 Claude，跟記錄/名單同一套名字。
+    # 事實名單只用暱稱：顯示名稱先換暱稱再列，避免 Claude 對不上人
     taggable = []
     for name in (state.get("members") or {}).values():
-        name = str(name or "").strip()
+        name = _nickname(str(name or "").strip())
         if name and name not in ("群友", BOT_NAME) and name not in taggable:
             taggable.append(name)
     for alias in (state.get("aliases") or {}):
-        alias = str(alias or "").strip()
+        alias = _nickname(str(alias or "").strip())
         if alias and alias not in ("群友", BOT_NAME) and alias not in taggable:
             taggable.append(alias)
-    # 種子暱稱：顯示名稱已學到 userId 的，暱稱也可真 tag
-    for nickname, display in SEED_ALIASES.items():
-        if display in taggable and nickname not in taggable:
-            taggable.append(nickname)
     facts = [f"現在時間：{_fmt_ts(time.time())}",
              "群組名單：" + "、".join(SEED_ROSTER),
              "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")
-             + "（含 LINE 顯示名稱與群組暱稱，兩者可能不同指同一人；"
-               "要 tag 就原樣寫 @暱稱 或 @顯示名稱）"]
+             + "（要 tag 就寫 @暱稱）"]
     if stamps:
         facts.append(f"你的聊天記錄從 {_fmt_ts(min(stamps))} 開始，"
                      f"最新一則 {_fmt_ts(max(stamps))}；"
@@ -919,7 +939,7 @@ def _context_block(context_key: str) -> str:
         facts.append("你手邊沒有帶時間的聊天記錄")
     parts = ["【事實】\n" + "\n".join(facts)]
     if summary:
-        parts.append(f"【長期記憶摘要】\n{summary}")
+        parts.append(f"【長期記憶摘要】\n{_nicknamed_text(summary)}")
     recent = _recent_history_for_ai(history)
     if recent:
         parts.append(
@@ -934,6 +954,8 @@ def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
     """依完整群組對話+摘要產生回覆；AI 不可用回 None。
     人格規則全在 style_guide.md，這裡只給記錄+最新訊息+簡短指向。"""
     context = _context_block(context_key)
+    speaker = _nickname(speaker)
+    text = _nicknamed_text(text)
     latest = f"{speaker}：{text}" if speaker else text
     prompt = (
         (context + "\n\n" if context else "")
@@ -1315,7 +1337,7 @@ def period_summary():
     """定時器每 6 小時敲一次（force=1 立即敲）：掃群組記憶，
     把事實+最近記錄餵 Claude 自主說話並 push。程式只做傳輸，
     不判斷沉默、不檢查句型；@名字 轉真 tag 在 push 時處理。
-    6 小時內已敲過跳過。需 ?token= 與 POKE_TOKEN 相符。
+    1 小時內已敲過跳過（force=1 略過）。需 ?token= 與 POKE_TOKEN 相符。
     回傳只含計數，不洩漏內容與 group id。"""
     token = request.args.get("token", "")
     if not POKE_TOKEN or not hmac.compare_digest(token, POKE_TOKEN):
@@ -1337,7 +1359,7 @@ def period_summary():
                 app.logger.exception("總結掃描讀狀態失敗，跳過一個群組")
                 continue
             if not force and now - float(state.get("last_summary_at") or 0.0) \
-                    < SUMMARY_WINDOW_SECONDS:
+                    < SUMMARY_DEDUP_SECONDS:
                 result["skipped_recent_summary"] += 1
                 continue
             if not (state.get("history") or []):
