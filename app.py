@@ -148,22 +148,14 @@ POKE_VINCENT_FALLBACK = ("好 Vincent 人家罵我垃圾Ai 你補一句白痴 "
 
 
 def _load_system_prompt() -> str:
-    """system prompt = style_guide.md 全文 + 身分與長度補充。"""
+    """system prompt = style_guide.md 全文，不加任何補充指令。"""
     guide_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style_guide.md")
     try:
         with open(guide_path, encoding="utf-8") as f:
-            guide = f.read()
+            return f.read()
     except OSError:
-        app.logger.warning("讀不到 style_guide.md，AI 只用身分說明")
-        guide = ""
-    # 人格與行為規則全在 style_guide.md（每次完整餵給 AI），
-    # 這裡只留簡短指向，不散落重複指令。
-    return (
-        guide
-        + "\n\n---\n"
-        + "以上是你的完整人格指南，照指南回覆。"
-          "只輸出要傳送的訊息本身，1-2 句，不要加引號或說明。"
-    )
+        app.logger.warning("讀不到 style_guide.md，system prompt 為空")
+        return ""
 
 
 SYSTEM_PROMPT = _load_system_prompt()
@@ -954,10 +946,7 @@ def _context_block(context_key: str) -> str:
             taggable.append(alias)
     facts = [f"現在時間：{_fmt_ts(time.time())}",
              "群組名單：" + "、".join(SEED_ROSTER),
-             "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")
-             + "（要 tag 就寫 @暱稱）"]
-    facts.append("你對這群人有長期了解：他們的個性、梗與往事都在"
-                 "你的人格指南裡，聊到舊事就自然用上，不要否認知道")
+             "可真tag名單：" + ("、".join(taggable) if taggable else "（尚無）")]
     parts = ["【事實】\n" + "\n".join(facts)]
     if summary:
         parts.append(f"【長期記憶摘要】\n{_nicknamed_text(summary)}")
@@ -980,8 +969,7 @@ def ai_reply(text: str, context_key: str, speaker: str = "") -> str | None:
     latest = f"{speaker}：{text}" if speaker else text
     prompt = (
         (context + "\n\n" if context else "")
-        + f"【最新訊息（發話者：{speaker or '對方'}）】\n{latest}\n\n"
-        + "照人格指南回應最新訊息，像群友接話，1-2 句。"
+        + f"【最新訊息（發話者：{speaker or '對方'}）】\n{latest}"
     )
     return _call_ai([{"role": "user", "content": prompt}])
 
@@ -991,8 +979,7 @@ def ai_interject(context_key: str) -> str:
     context = _context_block(context_key)
     prompt = (
         (context + "\n\n" if context else "")
-        + "【情境】群組聊得很熱鬧，沒人 tag 你，你主動跳出來插一句話。"
-          "照人格指南插話，像群友接話，1-2 句。"
+        + "【情境】群組聊得很熱鬧，沒人 tag 你。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) or INTERJECT_FALLBACK
 
@@ -1327,7 +1314,7 @@ def poke_vincent():
         prompt = (
             (context + "\n\n" if context else "")
             + "【情境】Vincent 剛引用你的話說「連罵你什麼都不知道你還要整頓」，"
-              "又補一句「白痴」。照人格指南主動回他，開頭 @Vincent，1-2 句。"
+              "又補一句「白痴」。"
         )
         text = _call_ai([{"role": "user", "content": prompt}]) or POKE_VINCENT_FALLBACK
         sent, sent_ids = push_text(context_key, text)
@@ -1347,8 +1334,6 @@ def ai_period_summary(context_key: str) -> str:
     prompt = (
         _context_block(context_key)
         + "\n\n【情境】你自己想跳出來說句話。"
-          "照人格指南順著聊天接話，自己決定回什麼、點誰，1-2 句；"
-          "不要提定時、時間到了或讀記錄這類幕後的事。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) \
         or SUMMARY_FALLBACK
