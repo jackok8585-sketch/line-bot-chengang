@@ -344,18 +344,32 @@ def _fmt_ts(ts) -> str:
     return time.strftime("%m/%d %H:%M", time.localtime(ts))
 
 
+def _is_bot_history_entry(m) -> bool:
+    """history 這則是不是機器人自己說的話（role/name/content 前綴任一命中）。"""
+    if not isinstance(m, dict):
+        return False
+    if m.get("role") == "assistant":
+        return True
+    if str(m.get("name") or "").strip() == BOT_NAME:
+        return True
+    content = str(m.get("content") or "").lstrip()
+    return content.startswith((BOT_NAME + "：", BOT_NAME + ":"))
+
+
 def _transcript(history: list[dict]) -> str:
-    """把 history 轉成逐行對話紀錄，每行帶時間與發話者。"""
+    """把 history 轉成逐行對話紀錄，每行帶時間與發話者。
+    機器人自己的過去訊息一律不給，避免它學自己記仇、繞圈重複；
+    儲存的完整記錄不動，只在餵出時過濾。"""
     lines = []
     for m in history or []:
+        if _is_bot_history_entry(m):
+            continue
         if not isinstance(m, dict):  # 舊格式字串等，容忍不掛
             lines.append(str(m or ""))
             continue
         content = _nicknamed_text(str(m.get("content") or ""))
         stamp = f"[{_fmt_ts(m.get('ts'))}] "
-        if m.get("role") == "assistant":
-            lines.append(f"{stamp}聊天的轉型正義（你）：{content}")
-        elif m.get("name"):
+        if m.get("name"):
             # content 已是「名字：文字」
             lines.append(stamp + content)
         else:
@@ -883,25 +897,24 @@ def _call_ai(messages: list[dict]) -> str | None:
     return None
 
 
-def _recent_history_for_ai(history: list[dict], limit: int = 20,
-                           assistant_limit: int = 2) -> list[dict]:
-    """餵 AI 的記錄只給最近 20 則，其中機器人自己的訊息只留最近 2 則，
-    避免它看著自己舊回覆學重複、越回越制式。儲存的完整記錄不動。"""
-    picked, assistant_seen = [], 0
+def _recent_history_for_ai(history: list[dict], limit: int = 20) -> list[dict]:
+    """餵 AI 的記錄只給最近 20 則群友訊息，機器人自己的過去訊息
+    完全不給，避免它看著自己舊回覆學記仇、繞圈重複。
+    儲存的完整記錄不動，只在餵出時過濾。"""
+    picked = []
     for m in reversed(history or []):
         if len(picked) >= limit:
             break
-        if isinstance(m, dict) and m.get("role") == "assistant":
-            assistant_seen += 1
-            if assistant_seen > assistant_limit:
-                continue
+        if _is_bot_history_entry(m):
+            continue
         picked.append(m)
     return list(reversed(picked))
 
 
 def _context_block(context_key: str) -> str:
     """餵給 Claude 的全部事實：現在時間、群組名單、可真 tag 名單、
-    長期了解、長期摘要、帶時間與發話者的最近記錄（20 則、自己只留 2 則）。判斷與說法
+    長期了解、長期摘要、帶時間與發話者的最近記錄（最近 20 則群友訊息，
+    機器人自己的過去訊息完全不給）。判斷與說法
     全交 Claude 依人格指南融會貫通，程式不下任何判斷。"""
     state = _load_state(context_key)
     summary, history = state.get("summary") or "", state.get("history") or []
