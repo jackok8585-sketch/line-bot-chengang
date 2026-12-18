@@ -874,10 +874,14 @@ def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_token
             "system": system,
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": 0.9,
         },
         timeout=AI_TIMEOUT_SECONDS,
     )
+    if not resp.ok:
+        app.logger.error(
+            "Anthropic API 錯誤 status=%s model=%s body=%s",
+            resp.status_code, AI_MODEL, resp.text[:2000],
+        )
     resp.raise_for_status()
     blocks = resp.json().get("content", [])
     return "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
