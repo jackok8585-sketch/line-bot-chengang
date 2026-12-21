@@ -82,18 +82,20 @@ UPSTASH_TIMEOUT_SECONDS = 5
 HISTORY_MAX = 60       # DB 每群組/使用者保留最近 60 則（全群記錄需要較長）
 HISTORY_KEEP_AFTER_SUMMARY = 30
 
-# 主動插話：累計未插話訊息達門檻才 push，且兩次至少間隔冷卻秒數。
-# LINE 免費方案 push 額度有限（每月約 200 則），門檻+冷卻雙重節制。
+# 主動插話已取消（2026-12-21 Chang 要求：只有提到 Jack綱/月工/宸綱/綱哥
+# 才跳出來回，見下方六小時檢查）。門檻保留供日後重開，開關關閉時不插話。
+INTERJECT_ENABLED = False
 INTERJECT_THRESHOLD = 30
 INTERJECT_COOLDOWN_SECONDS = 10 * 60
 
-# /summary 防重複窗口：距上次總結未滿此秒數的群組跳過
+# /summary 防重複窗口：距上次跳出來回未滿此秒數的群組跳過
 # （防定時器重敲/手動重打造成洗版燒額度；外部定時器仍每 6 小時敲）。
 SUMMARY_DEDUP_SECONDS = 1 * 3600
-# 六小時總結只在「過去 6 小時內群組有人說話」時才推：
-# 例：10 點有人說話 -> 12 點總結；12 點後到 18 點沒人說 -> 18 點不總結；
-# 12 點後有人說話 -> 18 點總結。機器人自己的訊息不算有人說話。
+# 六小時回覆已取消，改為每 6 小時檢查一次：過去 6 小時內群組有人提到
+# Jack綱/月工/宸綱/綱哥、且那次提及還沒回過，才跳出來回；沒提到就安靜。
+# Jack綱自己說的話與機器人自己的訊息不算「有人提到」。
 SUMMARY_WINDOW_SECONDS = 6 * 3600
+SUMMARY_KEYWORDS = ("jack綱", "jack 綱", "月工", "宸綱", "綱哥")
 SUMMARY_FALLBACK = "好 你再想想"
 # 成員清單同步節流（只為 @名字 轉真 tag 學 userId）
 MEMBERS_SYNC_INTERVAL_SECONDS = 3600
@@ -1000,7 +1002,10 @@ def ai_interject(context_key: str) -> str:
 
 def maybe_interject(source: dict, context_key: str) -> bool:
     """達門檻且過冷卻才 push 插話。回傳是否已插話。push 失敗不影響記錄，
-    但一樣歸零計數+記時間，避免每則訊息重試燒 push 額度。"""
+    但一樣歸零計數+記時間，避免每則訊息重試燒 push 額度。
+    INTERJECT_ENABLED 關閉時永遠不主動插話（2026-12-21 起）。"""
+    if not INTERJECT_ENABLED:
+        return False
     state = _load_state(context_key)
     if state["interject_count"] < INTERJECT_THRESHOLD:
         return False
@@ -1342,11 +1347,20 @@ def poke_vincent():
         return {"ok": True, "pushed": True, **debug}
 
 
-def _latest_group_message_ts(state: dict) -> float:
-    """最近一則群友訊息的時間（epoch 秒）；機器人自己的不算，沒記錄回 0。"""
+def _latest_keyword_mention_ts(state: dict) -> float:
+    """最近一次群友提到 Jack綱/月工/宸綱/綱哥的時間（epoch 秒），沒有回 0。
+    Jack綱自己說的話不算（發話者前綴也不算提及），機器人自己的不算。"""
     latest = 0.0
     for m in state.get("history") or []:
         if m.get("role") != "user":
+            continue
+        name = str(m.get("name") or "").strip()
+        if name == "Jack綱":
+            continue
+        content = str(m.get("content") or "")
+        if name and content.startswith(name + "："):
+            content = content[len(name) + 1:]
+        if not any(kw in content.lower() for kw in SUMMARY_KEYWORDS):
             continue
         try:
             ts = float(m.get("ts") or 0.0)
@@ -1358,20 +1372,20 @@ def _latest_group_message_ts(state: dict) -> float:
 
 
 def ai_period_summary(context_key: str) -> str:
-    """定時器敲門：把事實+最近記錄餵 Claude，照人格指南自己決定
-    說什麼、總結什麼、點誰。程式不判斷沉默、不檢查句型。"""
+    """六小時檢查敲門：過去 6 小時有人提到 Jack綱/月工/宸綱/綱哥，
+    把事實+最近記錄餵 Claude，照人格指南自己決定說什麼、點誰。"""
     prompt = (
         _context_block(context_key)
-        + "\n\n【情境】你自己想跳出來說句話。"
+        + "\n\n【情境】過去 6 小時群組裡有人提到你。"
     )
     return _call_ai([{"role": "user", "content": prompt}]) \
         or SUMMARY_FALLBACK
 
 @app.route("/summary", methods=["GET"])
 def period_summary():
-    """定時器每 6 小時敲一次（force=1 立即敲）：掃群組記憶，
-    只總結過去 6 小時內有人說話、且那段話還沒被總結過的群組
-    （10 點說話 -> 12 點總結；之後到 18 點沒人說 -> 18 點不總結），
+    """定時器每 6 小時檢查一次（force=1 立即敲）：掃群組記憶，
+    六小時總結已取消；只有過去 6 小時內有人提到 Jack綱/月工/宸綱/綱哥、
+    且那次提及還沒回過的群組，才跳出來回，沒提到就安靜。
     把事實+最近記錄餵 Claude 自主說話並 push。程式只做傳輸，
     不判斷沉默、不檢查句型；@名字 轉真 tag 在 push 時處理。
     1 小時內已敲過跳過（force=1 略過以上檢查）。需 ?token= 與 POKE_TOKEN 相符。
@@ -1403,9 +1417,9 @@ def period_summary():
                 result["skipped_no_new"] += 1
                 continue
             if not force:
-                # 只總結「過去 6 小時內有人說話、且那段話還沒被總結過」的群組。
-                # 例：10 點說話 -> 12 點總結；之後到 18 點沒人說 -> 18 點跳過。
-                latest_talk = _latest_group_message_ts(state)
+                # 只有「過去 6 小時內有人提到 Jack綱/月工/宸綱/綱哥、
+                # 且那次提及還沒回過」才跳出來回，沒提到就安靜。
+                latest_talk = _latest_keyword_mention_ts(state)
                 last_summary = float(state.get("last_summary_at") or 0.0)
                 if latest_talk <= now - SUMMARY_WINDOW_SECONDS \
                         or latest_talk <= last_summary:
