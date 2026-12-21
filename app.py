@@ -1378,12 +1378,12 @@ def _latest_keyword_mention_ts(state: dict) -> float:
     return latest
 
 
-def ai_period_summary(context_key: str) -> str:
+def ai_period_summary(context_key: str, note: str = "") -> str:
     """六小時檢查敲門：過去 6 小時有人提到 Jack綱/月工/宸綱/綱哥，
     把事實+最近記錄餵 Claude，照人格指南自己決定說什麼、點誰。"""
     prompt = (
         _context_block(context_key)
-        + "\n\n【情境】過去 6 小時群組裡有人提到你。"
+        + "\n\n【情境】" + (note or "過去 6 小時群組裡有人提到你。")
     )
     return _call_ai([{"role": "user", "content": prompt}]) \
         or SUMMARY_FALLBACK
@@ -1433,7 +1433,9 @@ def period_summary():
                     result["skipped_no_new"] += 1
                     continue
             # 程式只傳輸：Claude 讀記錄自己決定說什麼、點誰
-            text = ai_period_summary(context_key)
+            text = ai_period_summary(
+                context_key,
+                note=request.args.get("note", "").strip()[:200])
             sent, sent_ids = push_text(context_key, text)
             if not sent:
                 # push 失敗不標記，下次定時敲再試（不燒額度：失敗不計）
