@@ -185,6 +185,7 @@ _histories: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_MAX))
 _summaries: dict[str, str] = {}
 _interject_state: dict[str, dict] = {}  # context_key -> {count, last_at}
 _bot_message_ids: dict[str, list] = {}  # context_key -> 最近 bot 訊息 id（引用觸發用）
+_bot_message_texts: dict[str, dict] = {}  # context_key -> {bot 訊息 id: 原文}（引用時給 AI 看引的是哪句）
 _poked_vincent: dict[str, bool] = {}  # context_key -> /poke-vincent 是否已推過
 _last_summary_at: dict[str, float] = {}  # context_key -> 上次六小時總結時間
 _updated_at: dict[str, float] = {}  # context_key -> 最後更新時間（記憶體 fallback）
@@ -221,7 +222,7 @@ def _redis_command(command: list) -> object:
 
 def _empty_state() -> dict:
     return {"summary": "", "history": [], "interject_count": 0,
-            "last_interject_at": 0.0, "bot_message_ids": [],
+            "last_interject_at": 0.0, "bot_message_ids": [], "bot_message_texts": {},
             "poked_vincent": False, "last_summary_at": 0.0,
             "updated_at": 0.0, "members": {}, "aliases": {}, "last_spoke": {},
             "members_synced_at": 0.0, "members_ids_status": 0}
@@ -248,6 +249,10 @@ def _load_state(context_key: str) -> dict:
                 state["bot_message_ids"] = [
                     str(i) for i in (data.get("bot_message_ids") or [])
                 ][-BOT_MESSAGE_IDS_MAX:]
+                bmt = data.get("bot_message_texts") or {}
+                state["bot_message_texts"] = {
+                    str(k): str(v) for k, v in bmt.items() if k and v
+                } if isinstance(bmt, dict) else {}
                 state["poked_vincent"] = bool(data.get("poked_vincent"))
                 state["last_summary_at"] = float(data.get("last_summary_at") or 0.0)
                 state["updated_at"] = float(data.get("updated_at") or 0.0)
@@ -284,6 +289,7 @@ def _load_state(context_key: str) -> dict:
             "interject_count": int(interject.get("count") or 0),
             "last_interject_at": float(interject.get("last_at") or 0.0),
             "bot_message_ids": list(_bot_message_ids.get(context_key) or []),
+            "bot_message_texts": dict(_bot_message_texts.get(context_key) or {}),
             "poked_vincent": bool(_poked_vincent.get(context_key)),
             "last_summary_at": float(_last_summary_at.get(context_key) or 0.0),
             "updated_at": float(_updated_at.get(context_key) or 0.0),
@@ -301,6 +307,10 @@ def _save_state(context_key: str, state: dict) -> None:
     state["updated_at"] = time.time()  # 供掃描時判斷最近活躍的群組
     state["history"] = state["history"][-HISTORY_MAX:]
     state["bot_message_ids"] = list(state.get("bot_message_ids") or [])[-BOT_MESSAGE_IDS_MAX:]
+    keep = set(state["bot_message_ids"])
+    state["bot_message_texts"] = {
+        k: v for k, v in (state.get("bot_message_texts") or {}).items()
+        if k in keep}
     if _upstash_enabled():
         try:
             _redis_command([
@@ -319,6 +329,7 @@ def _save_state(context_key: str, state: dict) -> None:
             "last_at": state["last_interject_at"],
         }
         _bot_message_ids[context_key] = list(state["bot_message_ids"])
+        _bot_message_texts[context_key] = dict(state.get("bot_message_texts") or {})
         _poked_vincent[context_key] = bool(state.get("poked_vincent"))
         _last_summary_at[context_key] = float(state.get("last_summary_at") or 0.0)
         _updated_at[context_key] = float(state.get("updated_at") or 0.0)
@@ -459,8 +470,10 @@ def _append_history(context_key: str, user_text: str, assistant_text: str) -> No
     _append_assistant(context_key, assistant_text)
 
 
-def _remember_bot_message_ids(context_key: str, message_ids) -> None:
-    """存 reply/push 回傳的 sentMessages id（最近 50 個），供引用觸發比對。"""
+def _remember_bot_message_ids(context_key: str, message_ids,
+                              text: str = "") -> None:
+    """存 reply/push 回傳的 sentMessages id（最近 50 個）與原文，
+    供引用觸發比對、以及引用時讓 AI 知道引的是哪句。"""
     ids = [str(i) for i in (message_ids or []) if i]
     if not ids or not context_key:
         return
@@ -469,7 +482,19 @@ def _remember_bot_message_ids(context_key: str, message_ids) -> None:
         merged = state["bot_message_ids"] + [i for i in ids
                                              if i not in state["bot_message_ids"]]
         state["bot_message_ids"] = merged[-BOT_MESSAGE_IDS_MAX:]
+        if text:
+            for i in ids:
+                state["bot_message_texts"][i] = text[:1000]
         _save_state(context_key, state)
+
+
+def _quoted_bot_text(context_key: str, message: dict) -> str:
+    """被引用的機器人訊息原文；查不到回空字串。"""
+    quoted_id = message.get("quotedMessageId")
+    if not quoted_id:
+        return ""
+    return _load_state(context_key).get("bot_message_texts", {}).get(
+        str(quoted_id), "")
 
 
 def _is_quoted_bot_message(context_key: str, message: dict) -> bool:
@@ -1016,7 +1041,7 @@ def maybe_interject(source: dict, context_key: str) -> bool:
     sent, sent_ids = push_text(target, text)
     if sent:
         _append_assistant(context_key, text, reset_interject=True, mark_interject=True)
-        _remember_bot_message_ids(context_key, sent_ids)
+        _remember_bot_message_ids(context_key, sent_ids, text)
     else:
         with _history_lock:
             state = _load_state(context_key)
@@ -1120,7 +1145,7 @@ def handle_event(event: dict) -> None:
                        or source.get("userId") or "")
         sent_ids = reply_text(reply_token, WELCOME_MESSAGE)
         if context_key:
-            _remember_bot_message_ids(context_key, sent_ids)
+            _remember_bot_message_ids(context_key, sent_ids, WELCOME_MESSAGE)
         return
 
     if event_type != "message":
@@ -1156,7 +1181,13 @@ def handle_event(event: dict) -> None:
         # 引用訊息 webhook 只給 quotedMessageId、不給引用內容，
         # 記錄時標註引用，讓 AI 知道要回上面那則（內容在記錄裡找得到）。
         speaker = get_display_name(source) if is_group else ""
-        record_text = text + "（引用了上面一則訊息）" if quoted else text
+        if quoted:
+            quoted_text = _quoted_bot_text(context_key, message)
+            record_text = text + (
+                f"（引用了你說的：『{quoted_text}』）" if quoted_text
+                else "（引用了上面一則訊息）")
+        else:
+            record_text = text
         _record_message(context_key, speaker, record_text,
                         count_interject=is_group and not triggered,
                         user_id=source.get("userId") or "" if is_group else "")
@@ -1193,7 +1224,7 @@ def handle_event(event: dict) -> None:
                 app.logger.warning("reply 失敗，改用 push 補送")
                 _, sent_ids = push_text(context_key, reply,
                                         context_key=context_key)
-            _remember_bot_message_ids(context_key, sent_ids)
+            _remember_bot_message_ids(context_key, sent_ids, reply)
         elif is_group:
             # 沒被叫到：只記錄，聊太熱鬧（達門檻+過冷卻）才主動插一句
             maybe_interject(source, context_key)
@@ -1347,7 +1378,7 @@ def poke_vincent():
         if not sent:
             return {"ok": False, "reason": "push_failed", **debug}, 502
         _append_assistant(context_key, text, reset_interject=True)
-        _remember_bot_message_ids(context_key, sent_ids)
+        _remember_bot_message_ids(context_key, sent_ids, text)
         state = _load_state(context_key)
         state["poked_vincent"] = True  # 只推一次，防重複呼叫
         _save_state(context_key, state)
@@ -1442,7 +1473,7 @@ def period_summary():
                 result["push_failed"] += 1
                 continue
             _append_assistant(context_key, text, reset_interject=True)
-            _remember_bot_message_ids(context_key, sent_ids)
+            _remember_bot_message_ids(context_key, sent_ids, text)
             state = _load_state(context_key)
             state["last_summary_at"] = time.time()
             _save_state(context_key, state)
