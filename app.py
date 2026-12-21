@@ -1,4 +1,4 @@
-"""聊天的轉型正義 — LINE Messaging API webhook server.
+"""宸綱的發言人 — LINE Messaging API webhook server.
 
 設定（環境變數，不要把密鑰寫進程式碼）:
     LINE_CHANNEL_SECRET        LINE Developers 後台的 Channel secret
@@ -67,7 +67,7 @@ CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply"
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
-BOT_NAME = "聊天的轉型正義"
+BOT_NAME = "宸綱的發言人"
 
 AI_PROVIDER = os.environ.get("AI_PROVIDER", "openai").strip().lower()
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
@@ -441,7 +441,7 @@ def _append_assistant(context_key: str, text: str,
     with _history_lock:
         state = _load_state(context_key)
         state["history"].append(
-            {"role": "assistant", "name": "聊天的轉型正義", "content": text,
+            {"role": "assistant", "name": BOT_NAME, "content": text,
              "ts": time.time()})
         if reset_interject:
             state["interject_count"] = 0
@@ -1042,7 +1042,7 @@ def rule_fallback(text: str, context_key: str = "",
     if any(k in lowered for k in ("你好", "哈囉", "hi", "hello")):
         return "嗨 有事跟我說就好"
     if "你是誰" in cleaned:
-        return "我是聊天的轉型正義，沈默螺旋的終結者"
+        return "我就是Jack綱啊 只是比較暗的那個"
     if any(k in cleaned for k in ("謝謝", "感謝")):
         return "沒事 不會"
     return "我意思是 你想問的是哪個部分"
