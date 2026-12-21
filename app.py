@@ -1186,6 +1186,13 @@ def handle_event(event: dict) -> None:
                 reply = rule_fallback(text, context_key=context_key,
                                       mention_only=mention_only)
             sent_ids = reply_text(reply_token, reply, context_key=context_key)
+            if not sent_ids:
+                # replyToken 可能因服務休眠喚醒太慢而過期：改用 push 補送，
+                # 不然被叫到卻完全沒回（2026-12-21 12:56 公魔引用沒回）。
+                # 只在 reply 失敗時才 push，正常回覆不吃 push 額度。
+                app.logger.warning("reply 失敗，改用 push 補送")
+                _, sent_ids = push_text(context_key, reply,
+                                        context_key=context_key)
             _remember_bot_message_ids(context_key, sent_ids)
         elif is_group:
             # 沒被叫到：只記錄，聊太熱鬧（達門檻+過冷卻）才主動插一句
