@@ -74,7 +74,7 @@ AI_API_KEY = os.environ.get("AI_API_KEY", "")
 _DEFAULT_MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-haiku-4-5"}
 AI_MODEL = os.environ.get("AI_MODEL", "") or _DEFAULT_MODELS.get(AI_PROVIDER, "")
 AI_MAX_TOKENS = 2000  # Opus 思考會吃額度，太小會空回覆走 fallback
-AI_TIMEOUT_SECONDS = 25  # LINE replyToken 約 1 分鐘時效，留緩衝
+AI_TIMEOUT_SECONDS = 45  # LINE replyToken 約 1 分鐘時效，查資料需要時間，留緩衝
 
 UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 UPSTASH_REDIS_REST_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
@@ -411,7 +411,7 @@ def _summarize(old_summary: str, history: list[dict]) -> str | None:
         if AI_PROVIDER == "openai":
             return _call_openai(messages, system="你是記憶摘要助手。", max_tokens=400) or None
         if AI_PROVIDER == "anthropic":
-            return _call_anthropic(messages, system="你是記憶摘要助手。", max_tokens=400) or None
+            return _call_anthropic(messages, system="你是記憶摘要助手。", max_tokens=400, use_web_search=False) or None
     except Exception:
         app.logger.exception("AI 摘要失敗，保留舊摘要")
     return None
@@ -894,7 +894,19 @@ def _call_openai(messages: list[dict], system: str = SYSTEM_PROMPT, max_tokens: 
     return resp.json()["choices"][0]["message"]["content"].strip()
 
 
-def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_tokens: int = AI_MAX_TOKENS) -> str:
+def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_tokens: int = AI_MAX_TOKENS, use_web_search: bool = True) -> str:
+    payload = {
+        "model": AI_MODEL,
+        "system": system,
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    if use_web_search:
+        payload["tools"] = [{
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 3,
+        }]
     resp = requests.post(
         "https://api.anthropic.com/v1/messages",
         headers={
@@ -902,12 +914,7 @@ def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_token
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         },
-        json={
-            "model": AI_MODEL,
-            "system": system,
-            "messages": messages,
-            "max_tokens": max_tokens,
-        },
+        json=payload,
         timeout=AI_TIMEOUT_SECONDS,
     )
     if not resp.ok:
