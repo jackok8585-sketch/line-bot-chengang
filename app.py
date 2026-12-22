@@ -958,30 +958,17 @@ def _call_ai(messages: list[dict]) -> str | None:
     return None
 
 
-def _recent_history_for_ai(history: list[dict], limit: int = 20, bot_limit: int = 5) -> list[dict]:
-    """餵 AI 的記錄給最近 20 則群友訊息，加上機器人自己最近 5 則，
-    讓它知道自己剛講過什麼、不重講；只給最近幾則，避免看著舊回覆
-    學記仇、繞圈重複。儲存的完整記錄不動，只在餵出時過濾。"""
-    picked, bot_picked = [], 0
-    for m in reversed(history or []):
-        if _is_bot_history_entry(m):
-            if bot_picked >= bot_limit:
-                continue
-            bot_picked += 1
-            picked.append(m)
-        else:
-            if len([x for x in picked if not _is_bot_history_entry(x)]) >= limit:
-                continue
-            picked.append(m)
-        if bot_picked >= bot_limit and len([x for x in picked if not _is_bot_history_entry(x)]) >= limit:
-            break
-    return list(reversed(picked))
+def _recent_history_for_ai(history: list[dict], limit: int = 30) -> list[dict]:
+    """餵 AI 的記錄是最近 30 則完整聊天，群友與機器人自己講的都包含，
+    照時間順序。完整記錄全部存在 Upstash 並持續更新；餵出時只取最近
+    30 則，避免每次把全部歷史塞給 AI 燒額度。"""
+    return list((history or [])[-limit:])
 
 
 def _context_block(context_key: str) -> str:
     """餵給 Claude 的全部事實：現在時間、群組名單、可真 tag 名單、
-    長期了解、長期摘要、帶時間與發話者的最近記錄（最近 20 則群友訊息
-    加機器人自己最近 5 則）。判斷與說法
+    長期了解、長期摘要、帶時間與發話者的最近記錄（最近 30 則完整聊天，
+    群友與機器人自己講的都包含）。判斷與說法
     全交 Claude 依人格指南融會貫通，程式不下任何判斷。"""
     state = _load_state(context_key)
     summary, history = state.get("summary") or "", state.get("history") or []
