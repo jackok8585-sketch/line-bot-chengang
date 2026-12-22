@@ -100,7 +100,7 @@ SUMMARY_FALLBACK = "好 你再想想"
 # 成員清單同步節流（只為 @名字 轉真 tag 學 userId）
 MEMBERS_SYNC_INTERVAL_SECONDS = 3600
 
-WELCOME_MESSAGE = "我是沈默螺旋的終結者，群組的整頓者"
+WELCOME_MESSAGE = "我就是月工"
 
 # 群組名單（使用者提供）：只是餵給 Claude 的事實，判斷與點名全交
 # Claude 依人格指南+聊天記錄決定，程式不做沉默判斷。
