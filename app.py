@@ -1,4 +1,4 @@
-"""宸綱的發言人 — LINE Messaging API webhook server.
+"""宸綱的心理醫生 — LINE Messaging API webhook server.
 
 設定（環境變數，不要把密鑰寫進程式碼）:
     LINE_CHANNEL_SECRET        LINE Developers 後台的 Channel secret
@@ -22,11 +22,11 @@
     - 主動插話：群組累計 30 則未插話訊息時，用 push 主動插一句，
       兩次至少間隔 10 分鐘。
     - 個人聊天：一律回覆。
-    - 回覆優先序：代發言 > 真正敏感資料攔截 > 誠實表明身分 > AI 回覆 > 規則 fallback。
+    - 回覆優先序：代發言 > AI 回覆 > 規則 fallback（AI 失敗時）。
       約嗎/邀約/承諾/價格等都交 AI 聰明即興、自己做決定式回覆，
       不提及宸綱/Chang 本人，不說等本人確認。
     - AI 的 system prompt 是 style_guide.md 全文；長期記憶存 Upstash
-      （summary + 最近 60 則 history，滿了自動摘要），未設定時用記憶體。
+      （summary + 最近 300 則 history，全部原文另存 archive 不丟），未設定時用記憶體。
     - join 事件（被加入群組/聊天室）：發歡迎訊息。
     - 程式只做傳輸/記錄/tag 轉換：把人格指南（system prompt）+
       事實（現在時間、群組名單、對這群人的長期了解）+ 帶時間與發話者的完整
@@ -67,20 +67,21 @@ CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply"
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
-BOT_NAME = "宸綱的發言人"
+BOT_NAME = "宸綱的心理醫生"
 
 AI_PROVIDER = os.environ.get("AI_PROVIDER", "openai").strip().lower()
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
 _DEFAULT_MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-haiku-4-5"}
 AI_MODEL = os.environ.get("AI_MODEL", "") or _DEFAULT_MODELS.get(AI_PROVIDER, "")
-AI_MAX_TOKENS = 2000  # Opus 思考會吃額度，太小會空回覆走 fallback
+AI_MAX_TOKENS = 6000  # 2026-12-24 Chang 要求移除限制：思考+長回覆都放行
 AI_TIMEOUT_SECONDS = 45  # LINE replyToken 約 1 分鐘時效，查資料需要時間，留緩衝
 
 UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 UPSTASH_REDIS_REST_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 UPSTASH_TIMEOUT_SECONDS = 5
-HISTORY_MAX = 60       # DB 每群組/使用者保留最近 60 則（全群記錄需要較長）
-HISTORY_KEEP_AFTER_SUMMARY = 30
+HISTORY_MAX = 300      # 狀態裡保留最近 300 則供回話；全部原文另存 archive 不丟
+HISTORY_KEEP_AFTER_SUMMARY = 200
+HISTORY_FEED_LIMIT = 200  # 回話餵最近 200 則完整記錄（含機器人自己講的）
 
 # 主動插話已取消（2026-12-21 Chang 要求：只有提到 Jack綱/月工/宸綱/綱哥
 # 才跳出來回，見下方六小時檢查）。門檻保留供日後重開，開關關閉時不插話。
@@ -100,7 +101,7 @@ SUMMARY_FALLBACK = "好 你再想想"
 # 成員清單同步節流（只為 @名字 轉真 tag 學 userId）
 MEMBERS_SYNC_INTERVAL_SECONDS = 3600
 
-WELCOME_MESSAGE = "我就是月工"
+WELCOME_MESSAGE = "我是宸綱的心理醫生"
 
 # 群組名單（使用者提供）：只是餵給 Claude 的事實，判斷與點名全交
 # Claude 依人格指南+聊天記錄決定，程式不做沉默判斷。
@@ -142,18 +143,7 @@ def _nicknamed_text(text: str) -> str:
             result = result.replace(display, nickname)
     return result
 
-# 真正敏感資料：只攔截索取密碼/驗證碼/私人地址等祕密與個資，不洩漏。
-# 約嗎/邀約/承諾/價格/感情/道歉等一律不攔截，交 AI 聰明即興回覆。
-SENSITIVE_REQUEST_RE = re.compile(
-    r"(密碼|驗證碼|身分證字號|身分證號碼|銀行帳號|信用卡號|api\s*key|金鑰|私人地址|住家地址)"
-    r".{0,8}(是什麼|多少|給我|告訴我|傳給我|貼出來|說出來)"
-    r"|(住哪裡|住哪|地址是什麼|地址給我|定位給我|即時位置)"
-    r"|(給我|告訴我|傳給我).{0,8}(密碼|驗證碼|身分證|銀行帳號|信用卡號|地址|定位)",
-    re.IGNORECASE,
-)
-SENSITIVE_REPLY = "這個不能講，換個話題，你再想想別的"
-HONESTY_KEYWORDS = ("自動回覆", "機器人嗎", "是本人嗎", "本人回的嗎", "ai回的", "AI回的")
-HONESTY_REPLY = "我是自動回覆的助理，不是本人即時打的"
+# 2026-12-24 Chang 要求限制全移除：不再有敏感詞/身分固定攔截，全部交 AI 自己回。
 
 INTERJECT_FALLBACK = "好 你們聊到這 我只問一句 你真的這麼認為嗎？"
 POKE_TOKEN = os.environ.get("POKE_TOKEN", "")
@@ -342,6 +332,37 @@ def _save_state(context_key: str, state: dict) -> None:
             state.get("members_ids_status") or 0)
 
 
+_archive_memory: dict[str, list] = defaultdict(list)  # Upstash 未設定時的全量原文（記憶體）
+
+
+def _archive_append(context_key: str, entries: list[dict],
+                    seed_history: list[dict] | None = None) -> None:
+    """把訊息原文全部存進 archive（bot_archive:<key> list），永不截斷。
+    第一次存時先把狀態裡既有的 history 一併種進去，舊記錄不漏。
+    archive 只存不讀（回話餵狀態裡最近 200 則＋摘要），失敗不影響回話。"""
+    entries = [e for e in (entries or []) if isinstance(e, dict)]
+    if not entries or not context_key:
+        return
+    if _upstash_enabled():
+        try:
+            key = f"bot_archive:{context_key}"
+            if not _redis_command(["LLEN", key]):
+                seed = [e for e in (seed_history or []) if isinstance(e, dict)]
+                if seed:
+                    _redis_command(["RPUSH", key] + [
+                        json.dumps(e, ensure_ascii=False) for e in seed])
+            _redis_command(["RPUSH", key] + [
+                json.dumps(e, ensure_ascii=False) for e in entries])
+            return
+        except Exception:
+            app.logger.exception("archive 存原文失敗（不影響回話）")
+    with _history_lock:
+        if not _archive_memory[context_key] and seed_history:
+            _archive_memory[context_key].extend(
+                e for e in seed_history if isinstance(e, dict))
+        _archive_memory[context_key].extend(entries)
+
+
 def _load_memory(context_key: str) -> tuple[str, list[dict]]:
     state = _load_state(context_key)
     return state["summary"], state["history"]
@@ -377,20 +398,23 @@ def _is_bot_history_entry(m) -> bool:
 
 def _transcript(history: list[dict]) -> str:
     """把 history 轉成逐行對話紀錄，每行帶時間與發話者。
-    機器人自己的過去訊息一律不給，避免它學自己記仇、繞圈重複；
-    儲存的完整記錄不動，只在餵出時過濾。"""
+    群友與機器人自己講的全部包含、照時間順序（2026-12-24 起不再過濾）。"""
     lines = []
     for m in history or []:
-        if _is_bot_history_entry(m):
-            continue
-        if not isinstance(m, dict):  # 舊格式字串等，容忍不掛
+        if not isinstance(m, dict):
             lines.append(str(m or ""))
             continue
         content = _nicknamed_text(str(m.get("content") or ""))
         stamp = f"[{_fmt_ts(m.get('ts'))}] "
-        if m.get("name"):
-            # content 已是「名字：文字」
-            lines.append(stamp + content)
+        name = _nickname(str(m.get("name") or "").strip())
+        if _is_bot_history_entry(m):
+            # 機器人自己的話：content 是原文，補上發話者前綴
+            if content.startswith((BOT_NAME + "：", BOT_NAME + ":")):
+                lines.append(stamp + content)
+            else:
+                lines.append(f"{stamp}{BOT_NAME}：{content}")
+        elif name:
+            lines.append(stamp + content)  # content 已是「名字：文字」
         else:
             lines.append(f"{stamp}對方：{content}")
     return "\n".join(lines)
@@ -401,7 +425,7 @@ def _summarize(old_summary: str, history: list[dict]) -> str | None:
     if not AI_API_KEY:
         return None
     prompt = (
-        "把以下群組對話濃縮成長期記憶摘要（繁體中文，300字內）："
+        "把以下群組對話濃縮成長期記憶摘要（繁體中文，1000字內）："
         "記住成員名字/綽號/個性/口頭禪、重要事件、約定、喜好。"
         "只輸出摘要本身。\n\n舊摘要：\n" + (old_summary or "（無）")
         + "\n\n新對話：\n" + _transcript(history)
@@ -409,9 +433,9 @@ def _summarize(old_summary: str, history: list[dict]) -> str | None:
     messages = [{"role": "user", "content": prompt}]
     try:
         if AI_PROVIDER == "openai":
-            return _call_openai(messages, system="你是記憶摘要助手。", max_tokens=400) or None
+            return _call_openai(messages, system="你是記憶摘要助手。", max_tokens=1500) or None
         if AI_PROVIDER == "anthropic":
-            return _call_anthropic(messages, system="你是記憶摘要助手。", max_tokens=400, use_web_search=False) or None
+            return _call_anthropic(messages, system="你是記憶摘要助手。", max_tokens=1500, use_web_search=False) or None
     except Exception:
         app.logger.exception("AI 摘要失敗，保留舊摘要")
     return None
@@ -438,8 +462,10 @@ def _record_message(context_key: str, speaker: str, text: str,
             if speaker and speaker != "群友":
                 state.setdefault("members", {})[str(user_id)] = speaker
         content = f"{speaker}：{text}" if speaker else text
-        state["history"].append({"role": "user", "name": speaker,
-                                 "content": content, "ts": time.time()})
+        entry = {"role": "user", "name": speaker,
+                 "content": content, "ts": time.time()}
+        _archive_append(context_key, [entry], seed_history=state["history"])
+        state["history"].append(entry)
         if count_interject:
             state["interject_count"] += 1
         _maybe_summarize(state)
@@ -453,9 +479,10 @@ def _append_assistant(context_key: str, text: str,
     """記錄機器人自己說的話；reset_interject 歸零計數，mark_interject 記插話時間。"""
     with _history_lock:
         state = _load_state(context_key)
-        state["history"].append(
-            {"role": "assistant", "name": BOT_NAME, "content": text,
-             "ts": time.time()})
+        entry = {"role": "assistant", "name": BOT_NAME, "content": text,
+                 "ts": time.time()}
+        _archive_append(context_key, [entry], seed_history=state["history"])
+        state["history"].append(entry)
         if reset_interject:
             state["interject_count"] = 0
         if mark_interject:
@@ -905,7 +932,7 @@ def _call_anthropic(messages: list[dict], system: str = SYSTEM_PROMPT, max_token
         payload["tools"] = [{
             "type": "web_search_20250305",
             "name": "web_search",
-            "max_uses": 3,
+            "max_uses": 5,
         }]
     resp = requests.post(
         "https://api.anthropic.com/v1/messages",
@@ -958,16 +985,16 @@ def _call_ai(messages: list[dict]) -> str | None:
     return None
 
 
-def _recent_history_for_ai(history: list[dict], limit: int = 30) -> list[dict]:
-    """餵 AI 的記錄是最近 30 則完整聊天，群友與機器人自己講的都包含，
+def _recent_history_for_ai(history: list[dict], limit: int = HISTORY_FEED_LIMIT) -> list[dict]:
+    """餵 AI 的記錄是最近 200 則完整聊天，群友與機器人自己講的都包含，
     照時間順序。完整記錄全部存在 Upstash 並持續更新；餵出時只取最近
-    30 則，避免每次把全部歷史塞給 AI 燒額度。"""
+    200 則，全部原文另存 archive 不丟。"""
     return list((history or [])[-limit:])
 
 
 def _context_block(context_key: str) -> str:
     """餵給 Claude 的全部事實：現在時間、群組名單、可真 tag 名單、
-    長期了解、長期摘要、帶時間與發話者的最近記錄（最近 30 則完整聊天，
+    長期了解、長期摘要、帶時間與發話者的最近記錄（最近 200 則完整聊天，
     群友與機器人自己講的都包含）。判斷與說法
     全交 Claude 依人格指南融會貫通，程式不下任何判斷。"""
     state = _load_state(context_key)
@@ -1081,7 +1108,7 @@ def rule_fallback(text: str, context_key: str = "",
 def generate_reply(text: str, context_key: str = "default",
                    already_recorded: bool = False, speaker: str = "",
                    mention_only: bool = False, quoted: bool = False) -> str:
-    """依優先序產生回覆：代發言 > 真正敏感攔截 > 誠實表明 > AI > 規則 fallback。
+    """產生回覆：代發言 > AI > 規則 fallback（AI 失敗時）。
     already_recorded=True 表示最新訊息已先記錄進歷史（群組全記錄流程），
     這裡只補記機器人的回覆，不重複記使用者訊息。
     speaker 為最新訊息發話者，傳給 AI 標明是誰在說話。
@@ -1098,15 +1125,7 @@ def generate_reply(text: str, context_key: str = "default",
                 "要幫你說什麼 格式是 發言人 幫我說 <內容>"
             break
 
-    # 2. 真正敏感資料索取：不洩漏，簡短帶過（其餘約/承諾/價格等都不攔截）
-    if reply is None and SENSITIVE_REQUEST_RE.search(cleaned):
-        reply = SENSITIVE_REPLY
-
-    # 3. 被問是否自動回覆：誠實表明是自動回覆助理，不提任何人名
-    if reply is None and any(k in cleaned for k in HONESTY_KEYWORDS):
-        reply = HONESTY_REPLY
-
-    # 4. AI 回覆（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
+    # 2. AI 回覆（限制全移除：不攔截、不固定句，全部交 AI 自己判斷）（去掉 @機器人 前綴再送，避免 AI 把提及當內容）
     if reply is None:
         if mention_only:
             # 只 tag 沒文字：舊版把「@聊天的轉型正義」原樣送 AI，
@@ -1123,7 +1142,7 @@ def generate_reply(text: str, context_key: str = "default",
             _append_history(context_key, ai_text, reply)
             return reply
 
-    # 5. AI 失敗或未設定：規則 fallback（只 tag 也依記錄回答，不沉默）
+    # 3. AI 失敗或未設定：規則 fallback（只有 AI 掛掉時才用）（只 tag 也依記錄回答，不沉默）
     if reply is None:
         reply = rule_fallback(cleaned, context_key=context_key,
                               mention_only=mention_only)
@@ -1153,6 +1172,19 @@ def handle_event(event: dict) -> None:
 
     message = event.get("message", {})
     if message.get("type") != "text":
+        # 非文字（貼圖/圖片/影片/語音/檔案）也記一筆佔位，記錄才完整；不觸發回覆
+        source = event.get("source") or {}
+        context_key = (source.get("groupId") or source.get("roomId")
+                       or source.get("userId") or "default")
+        is_group = source.get("type") in ("group", "room")
+        label = {"sticker": "[貼圖]", "image": "[圖片]", "video": "[影片]",
+                 "audio": "[語音]", "file": "[檔案]", "location": "[位置]"
+                 }.get(message.get("type"), f"[{message.get('type')}]")
+        with _history_lock:
+            _record_message(context_key,
+                            get_display_name(source) if is_group else "",
+                            label, count_interject=False,
+                            user_id=source.get("userId") or "" if is_group else "")
         return
 
     text = message.get("text", "")
